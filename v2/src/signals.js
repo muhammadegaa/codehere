@@ -408,8 +408,8 @@ function shape(line) {
   return { text, values };
 }
 
-// Two values cut to 40 characters, moved along only as far as the place they differ needs (Ega's hands-on run,
-// 21 Nov: both were cut at the start and the change was off the end). A value can be missing when a literal <v>
+// Two values cut to 40 characters, moved along only as far as the place they differ needs (a hands-on run of
+// rc.5: both were cut at the start and the change was off the end). A value can be missing when a literal <v>
 // in the line gave it the same shape as a line with one more value (cold review of the fix).
 const LOW = (v, k) => /[\uDC00-\uDFFF]/.test(v[k] ?? '');
 function around(a = '', b = '') {
