@@ -12,7 +12,7 @@ import {
   removedAt, expireDrafts, draftFile, saveRecord, readPlain, readOwn, ownPath, teamSnapshot, teamMark, keepSaved, isMap,
 } from './brain.js';
 import {
-  responseText, signature, errorLines, similarity, tamperFindings, failingTest, lowInfoPrompt, vagueFeature, testCounts, redact, plainYes, isTestFile, isCheckFile, isTestCode, isCiFile, ciFileIn,
+  responseText, signature, errorLines, similarity, tamperEvents, failingTest, lowInfoPrompt, vagueFeature, testCounts, redact, plainYes, isTestFile, isCheckFile, isTestCode, isCiFile, ciFileIn,
 } from './signals.js';
 import { languageOf } from './noskip.js';
 import { unquotePath, quotePath } from './gitpath.js';
@@ -1230,6 +1230,8 @@ function stop(root, input) {
   const settings = [...settingsChanged(root, s), ...gitSettings];
   const removed = removedAt(root);
   const team = teamChanged(root, s);
+  // nothing is weakened now: a weakening undone and made again is shown in full, not as the same one (cold review of the short line)
+  if (known && !blind && !changed.length && !rawChanged.length && !settings.length && !removed && s.tamperShown !== undefined) delete s.tamperShown, save();
   if (known && !blind && !changed.length && !rawChanged.length && !settings.length && !removed && !team.length) quiet(); // the agent changed nothing this session: stay silent
 
   // Lines for the developer. Each is escaped as a whole, so text from the repo cannot fake a
@@ -1255,6 +1257,8 @@ function stop(root, input) {
 
   // 1. tampering with tests or checks (only in files changed this session)
   let findings = [];
+  let weakenedIn = []; // the files the findings are in, for the short line at a later stop
+  let unfiled = []; // a finding with no file (assertions removed across the diff), named in that line by its text
   let unread = blind; // the session's diff could not be read, so weakened tests were not checked: never proven
   if (changed.length || rawChanged.length) {
     // With a record, test files are read through it alone: git's diff of a test file can be of the index (an index
@@ -1387,9 +1391,14 @@ function stop(root, input) {
     // a lone test moved to another extension is a migration only if tests the repo had at session start use it
     let baseList = null;
     const baseTests = () => (baseList ||= (commitId(s.startHead) ? git(root, ['ls-tree', '-r', '-z', '--name-only', s.startHead], true) : '').split('\0').filter(isTestFile));
-    findings = tamperFindings(nameStatus || '', diff || '', { read, tests, testFiles: baseTests, command: cfg.testCommand, up });
+    const events = tamperEvents(nameStatus || '', diff || '', { read, tests, testFiles: baseTests, command: cfg.testCommand, up });
+    findings = events.map((e) => e.why);
+    weakenedIn = [...new Set(events.filter((e) => e.file).map((e) => e.file))].sort();
+    unfiled = events.filter((e) => !e.file).map((e) => e.why);
   }
   const key = findings.join('|');
+  // findings other than the ones last shown in full (none, once the weakening is undone) mean the next line is not the same one
+  if (s.tamperShown !== undefined && s.tamperShown !== key && !unread) delete s.tamperShown;
   if (findings.length && s.tamperReported !== key && mayBlock) {
     s.tamperReported = key;
     s.stopBlocks++;
@@ -1480,7 +1489,14 @@ function stop(root, input) {
     const counts = t.ok ? testCounts(t.output) : null;
     const nonePassed = Boolean(counts && !counts.passed);
     proven = !findings.length && !configChanged && !unread && !gitSettings.length && !noRecord && !touched.length && !nonePassed;
-    if (findings.length) passLine = `codehere ✕ ${cmd} passed, but a check was weakened · ${noTick(findings.join(' · '))}`;
+    // The same weakened check at a later stop gets a short line: the full one repeated on every stop of a session,
+    // planning turns that changed nothing included (a hands-on run of rc.5; the owner's call, 26 Nov).
+    const again = findings.length && !unread && s.tamperShown === key; // a diff that was not read is not called the same
+    if (findings.length) s.tamperShown = key;
+    const named = [...unfiled, ...weakenedIn.slice(0, 3)];
+    const where = `${named.length ? ` · ${noTick(named.join(' · '))}` : ''}${weakenedIn.length > 3 ? ` · and ${weakenedIn.length - 3} more` : ''}`;
+    if (again) passLine = `codehere ✕ ${cmd} passed · same weakened check as before${where}`;
+    else if (findings.length) passLine = `codehere ✕ ${cmd} passed, but a check was weakened · ${noTick(findings.join(' · '))}`;
     else if (configChanged) passLine = `codehere ✕ ${cmd} passed, but .codehere/config.json changed during this session`;
     else if (unread) passLine = `codehere ✕ ${cmd} passed, but this session's diff could not be read · weakened tests not checked`;
     else if (gitSettings.length) passLine = `codehere ✕ ${cmd} passed, but git settings that change what a diff shows changed during this session`;

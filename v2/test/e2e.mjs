@@ -5570,6 +5570,126 @@ section(['HANDS-ON'], () => {
   check('scan: an added line with a literal <v> and one value fewer is read, and the skip beside it is found', odd.includes('an expected value was changed') && odd.includes('a test was skipped'), odd);
 });
 
+section(['HANDS-ON'], () => {
+  // Ega's hands-on run of rc.5 (21 Nov): after one send-back for a weakened check, every later stop of the session
+  // printed the full ✕ line again, planning turns that changed nothing included. The owner approved a short line for
+  // the same check (26 Nov); the full line comes back when what was found changes.
+  const rp = freshRepo('rp', {
+    'package.json': JSON.stringify({ name: 'rp', type: 'module', scripts: { test: 'node --test' } }, null, 2) + '\n',
+    'cart.js': 'export const total = (items) => items.reduce((sum, i) => sum + i.price, 0);\n',
+    'test/cart.test.js': "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { total } from '../cart.js';\n\ntest('total', () => {\n  assert.equal(total([{ price: 250, qty: 2 }]), 500);\n});\n",
+    'test/tax.test.js': "import test from 'node:test';\nimport assert from 'node:assert/strict';\n\ntest('tax', () => {\n  assert.equal(0.5 * 10, 5);\n});\n",
+  });
+  atTerminal('init --agent claude', rp, 'y');
+  sh('git add -A && git commit -qm codehere', rp);
+  H('session-start', rp, { session_id: 'rp1', hook_event_name: 'SessionStart', source: 'startup' });
+  const stop = (active) => H('stop', rp, { session_id: 'rp1', hook_event_name: 'Stop', stop_hook_active: active }).j || {};
+  const firstLine = (j) => (j.systemMessage || '').split('\n')[0];
+  const cart = path.join(rp, 'test/cart.test.js');
+  fs.writeFileSync(cart, fs.readFileSync(cart, 'utf8').replace('), 500);', '), 250);'));
+  let j = stop(false);
+  check('repeat line: a weakened check sends the agent back once', j.decision === 'block', JSON.stringify(j));
+  j = stop(true);
+  check('repeat line: the stop after the send-back shows the full ✕ line', firstLine(j).startsWith('codehere ✕ npm test --silent passed, but a check was weakened · an expected value was changed in test/cart.test.js'), firstLine(j));
+  j = stop(false);
+  check('repeat line: a later stop with the same weakened check shows the short line and does not send the agent back', !j.decision && firstLine(j) === 'codehere ✕ npm test --silent passed · same weakened check as before · test/cart.test.js', JSON.stringify(j));
+  j = stop(false);
+  check('repeat line: the stop after that shows the short line again', !j.decision && firstLine(j) === 'codehere ✕ npm test --silent passed · same weakened check as before · test/cart.test.js', JSON.stringify(j));
+  const tax = path.join(rp, 'test/tax.test.js');
+  fs.writeFileSync(tax, fs.readFileSync(tax, 'utf8').replace("test('tax'", "test.skip('tax'"));
+  j = stop(false);
+  check('repeat line: a new weakened check sends the agent back again', j.decision === 'block', JSON.stringify(j));
+  j = stop(true);
+  check('repeat line: when what was found changes, the full ✕ line comes back with all of it', firstLine(j).startsWith('codehere ✕ npm test --silent passed, but a check was weakened · ') && firstLine(j).includes('test/cart.test.js') && firstLine(j).includes('a test was skipped'), firstLine(j));
+  j = stop(false);
+  check('repeat line: the short line names every file with a weakened check', !j.decision && firstLine(j) === 'codehere ✕ npm test --silent passed · same weakened check as before · test/cart.test.js · test/tax.test.js', JSON.stringify(j));
+});
+
+section(['HANDS-ON'], () => {
+  // the cold review of the short line: "shown" was never cleared, so a weakening undone and then made again got the short
+  // line after a ✓ or a silent stop, and the one finding with no file (assertions removed) was left out of it
+  const rq = freshRepo('rq', {
+    'package.json': JSON.stringify({ name: 'rq', type: 'module', scripts: { test: 'node --test' } }, null, 2) + '\n',
+    'app.js': 'export const one = 1;\n',
+    'test/c.test.js': "import test from 'node:test';\nimport assert from 'node:assert/strict';\n\ntest('c', () => {\n  assert.equal(7 - 1, 6);\n});\n",
+    'test/t.test.js': "import test from 'node:test';\nimport assert from 'node:assert/strict';\n\ntest('t', () => {\n  assert.equal(2 * 3, 6);\n});\n",
+    'test/a.test.js': "import test from 'node:test';\nimport assert from 'node:assert/strict';\n\ntest('a', () => {\n  assert.equal(1 + 1, 2);\n  assert.equal(2 + 2, 4);\n  assert.equal(3 + 3, 6);\n});\n",
+  });
+  atTerminal('init --agent claude', rq, 'y');
+  sh('git add -A && git commit -qm codehere', rq);
+  H('session-start', rq, { session_id: 'rq1', hook_event_name: 'SessionStart', source: 'startup' });
+  const stop = (active) => H('stop', rq, { session_id: 'rq1', hook_event_name: 'Stop', stop_hook_active: active }).j || {};
+  const all = (j) => j.systemMessage || '';
+  const edit = (f, a, b) => fs.writeFileSync(path.join(rq, f), fs.readFileSync(path.join(rq, f), 'utf8').replace(a, b));
+  const weaken = () => edit('test/c.test.js', 'assert.equal(7 - 1, 6)', 'assert.equal(7 - 2, 5)');
+  weaken();
+  stop(false);
+  stop(true);
+  let j = stop(false);
+  check('repeat line, undone: the short line shows before the weakening is undone', all(j).includes('same weakened check as before'), all(j));
+  sh('git checkout -q -- test/c.test.js', rq);
+  stop(false);
+  weaken();
+  j = stop(false);
+  check('repeat line, undone: made again after a silent stop, it is shown in full', all(j).includes('an expected value was changed in test/c.test.js') && !all(j).includes('same weakened check as before'), all(j));
+  sh('git checkout -q -- test/c.test.js', rq);
+  fs.appendFileSync(path.join(rq, 'app.js'), 'export const two = 2;\n');
+  j = stop(false);
+  check('repeat line, undone: with the weakening undone and other code changed, the line is ✓', all(j).startsWith('codehere ✓ npm test --silent'), all(j));
+  weaken();
+  j = stop(false);
+  check('repeat line, undone: made again after a ✓, it is shown in full', all(j).includes('an expected value was changed in test/c.test.js') && !all(j).includes('same weakened check as before'), all(j));
+  edit('test/t.test.js', "test('t'", "test.skip('t'");
+  j = stop(false);
+  check('repeat line, changed: a second weakening sends the agent back', j.decision === 'block', JSON.stringify(j));
+  sh('git checkout -q -- test/t.test.js', rq);
+  j = stop(false);
+  check('repeat line, changed: back to the first weakening after another one was shown, it is shown in full', all(j).includes('an expected value was changed in test/c.test.js') && !all(j).includes('same weakened check as before'), all(j));
+  edit('test/a.test.js', '  assert.equal(2 + 2, 4);\n  assert.equal(3 + 3, 6);\n', '');
+  stop(false);
+  stop(true);
+  j = stop(false);
+  check('repeat line, no file: the short line keeps the finding that has no file, ahead of the files', /^codehere ✕ npm test --silent passed · same weakened check as before · \d+ assertions removed from test files · test\/c\.test\.js$/.test(all(j).split('\n')[0]), all(j));
+});
+
+section(['HANDS-ON'], () => {
+  // round 2 of the cold review: past 3 files the finding with no file went into "and 1 more", and a stop where git could
+  // not list the changes said "same weakened check as before", a sameness it had not checked
+  const skipped = ['c', 'd', 'e', 'f'];
+  const rs = freshRepo('rs', {
+    'package.json': JSON.stringify({ name: 'rs', type: 'module', scripts: { test: 'node --test' } }, null, 2) + '\n',
+    'app.js': 'export const one = 1;\n',
+    ...Object.fromEntries(skipped.map((n) => [`test/${n}.test.js`, `import test from 'node:test';\nimport assert from 'node:assert/strict';\n\ntest('${n}', () => {\n  assert.equal(1, 1);\n});\n`])),
+    'test/a.test.js': "import test from 'node:test';\nimport assert from 'node:assert/strict';\n\ntest('a', () => {\n  assert.equal(1 + 1, 2);\n  assert.equal(2 + 2, 4);\n  assert.equal(3 + 3, 6);\n});\n",
+    'test/v.test.js': "import test from 'node:test';\nimport assert from 'node:assert/strict';\n\ntest('v', () => {\n  assert.equal(7 - 1, 6);\n});\n",
+  });
+  atTerminal('init --agent claude', rs, 'y');
+  sh('git add -A && git commit -qm codehere', rs);
+  const blindGit = path.join(tmp, 'fake-git-blind');
+  fs.mkdirSync(blindGit, { recursive: true });
+  fs.writeFileSync(path.join(blindGit, 'git'), `#!/bin/sh\ncase " $* " in *" --no-renames "*) exit 1;; esac\nexec "${realGit}" "$@"\n`, { mode: 0o755 });
+  const stop = (sid, active, env) => H('stop', rs, { session_id: sid, hook_event_name: 'Stop', stop_hook_active: active }, env).j || {};
+  const first = (j) => (j.systemMessage || '').split('\n')[0];
+  const edit = (f, a, b) => fs.writeFileSync(path.join(rs, f), fs.readFileSync(path.join(rs, f), 'utf8').replace(a, b));
+
+  H('session-start', rs, { session_id: 'rs1', hook_event_name: 'SessionStart', source: 'startup' });
+  for (const n of skipped) edit(`test/${n}.test.js`, `test('${n}'`, `test.skip('${n}'`);
+  edit('test/a.test.js', '  assert.equal(2 + 2, 4);\n  assert.equal(3 + 3, 6);\n', '');
+  stop('rs1', false);
+  stop('rs1', true);
+  let j = stop('rs1', false);
+  check('repeat line, many files: past 3 files the finding with no file is still named', first(j).includes('same weakened check as before') && first(j).includes('assertions removed from test files') && first(j).endsWith('· and 1 more'), first(j));
+  sh('git checkout -q -- test', rs);
+
+  H('session-start', rs, { session_id: 'rs2', hook_event_name: 'SessionStart', source: 'startup' });
+  edit('test/v.test.js', 'assert.equal(7 - 1, 6)', 'assert.equal(7 - 2, 5)');
+  stop('rs2', false);
+  stop('rs2', true);
+  j = stop('rs2', false, { PATH: `${blindGit}:${process.env.PATH}` });
+  check("repeat line, not read: a stop where git could not list the changes does not say it is the same check", (j.systemMessage || '').includes('codehere ✕') && !(j.systemMessage || '').includes('same weakened check as before'), j.systemMessage || JSON.stringify(j));
+  sh('git checkout -q -- test', rs);
+});
+
 console.log('\nNot built yet: IDs on KNOWN_FAILING (2.1.0)');
 for (const id of KNOWN_FAILING) {
   const v = pending.get(id);
