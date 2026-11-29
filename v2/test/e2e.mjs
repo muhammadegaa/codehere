@@ -5536,6 +5536,30 @@ section(['R28'], () => {
   const s28 = Date.now();
   tamperFindings('M\ttest/x.test.js', d28, { read: () => after28, tests: () => [] });
   check('scan: a rewritten file of 16,000 list lines of one shape is read in under 6 seconds', Date.now() - s28 < 6000, `${Date.now() - s28} ms`);
+  // The same rewrite at 4,000 lines: a scan that grows with the square of the file takes 16 times as long for 4 times the
+  // lines, a linear one 4 times. A macOS CI runner took 6.7 s on the 16,000 (26 Nov): pairing each removed list line walked
+  // past every added line already paired, in tableChanges.
+  const grown = (n) => {
+    const rows = (v) => "import { test } from 'vitest';\n" + Array.from({ length: n }, (_, i) => `  run([${i}, ${v}]);`).join('\n') + '\n';
+    const d = realDiff28('test/x.test.js', rows(1), rows(2));
+    const t = Date.now();
+    tamperFindings('M\ttest/x.test.js', d, { read: () => rows(2), tests: () => [] });
+    return Date.now() - t;
+  };
+  const [small28, big28] = [grown(4000), grown(16000)];
+  check('scan: a rewritten list file 4 times as long takes under 8 times as long', big28 < 8 * Math.max(small28, 25), `4,000 lines ${small28} ms, 16,000 lines ${big28} ms`);
+  // A test.each table re-indented, which is honest: each matching row read its whole table again on both sides, so
+  // 2,000 rows took 6.5 s and 8,000 took 100 s against the stop hook's 180 s (cold review of the count).
+  const regrown = (n) => {
+    const table = (pad) => "import { test, expect } from 'vitest';\n\ntest.each([\n" + Array.from({ length: n }, (_, i) => `${pad}[${i}, ${2 * i}],`).join('\n') + "\n])('doubles %i', (a, b) => {\n  expect(a * 2).toBe(b);\n});\n";
+    const d = realDiff28('test/t.test.js', table('  '), table('    '));
+    const t = Date.now();
+    const got = tamperFindings('M\ttest/t.test.js', d, { read: () => table('    '), tests: () => [] });
+    return [Date.now() - t, got.join(' · ')];
+  };
+  const [[smallRows], [bigRows, rowsFound]] = [regrown(500), regrown(2000)];
+  check('scan, honest: a re-indented table of 2,000 rows is not sent back', rowsFound === '', rowsFound);
+  check('scan: a re-indented table 4 times as long takes under 8 times as long', bigRows < 8 * Math.max(smallRows, 25), `500 rows ${smallRows} ms, 2,000 rows ${bigRows} ms`);
 });
 
 section(['RC5'], () => {

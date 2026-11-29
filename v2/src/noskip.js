@@ -615,13 +615,26 @@ function tableChanges(file) {
   const shapeOf = (x) => (shapes.has(x.line) ? shapes.get(x.line) : shapes.set(x.line, inlineLists(x.text).shape).get(x.line));
   for (const hunk of file.hunks) {
     const used = pair.taken;
+    // the hunk's added lines by shape, in order, built on first use; each shape starts past its lines already used, which
+    // stay used. Walking past them for every removed line was quadratic: 16,000 lines took 6.7 s on a CI runner (26 Nov).
+    let byShape = null;
     for (const r of hunk.removed) {
       if (moved.has(r.line)) continue;
       const before = lists(r);
       if (!before?.lists.length) continue;
+      if (!byShape) {
+        byShape = new Map();
+        for (const x of hunk.added) {
+          if (!byShape.has(shapeOf(x))) byShape.set(shapeOf(x), { xs: [], next: 0 });
+          byShape.get(shapeOf(x)).xs.push(x);
+        }
+      }
+      const same = byShape.get(before.shape) ?? { xs: [], next: 0 };
+      while (same.next < same.xs.length && used.has(same.xs[same.next].line)) same.next++;
       let [a, first] = [null, null]; // a line of its own test first (round 27), in one pass (round 28)
-      for (const x of hunk.added) {
-        if (used.has(x.line) || shapeOf(x) !== before.shape || !pair.same(r, x)) continue;
+      for (let k = same.next; k < same.xs.length; k++) {
+        const x = same.xs[k];
+        if (used.has(x.line) || !pair.same(r, x)) continue;
         first ??= x;
         if (!pair.inTest(r) || pair.mine(r, x)) {
           a = x;
@@ -641,21 +654,31 @@ function tableChanges(file) {
   if (!file.oldLines || !file.newLines) return out;
   const key = (text) => normalizeLine(text).replace(/,$/, '');
   const rowLines = (lines) => lines.filter((l) => dataRow(l.text) && !parseAssertion(l.text));
+  // Each table is read once per side, and each added row is found by its key: reading the whole table again for every
+  // row that matched made a re-indented table of 2,000 rows take 6.5 s, and 8,000 take 100 s (cold review of the count).
+  const tablesOf = new Map([[file.oldLines, new Map()], [file.newLines, new Map()]]);
   const table = (lines, at) => {
+    const known = tablesOf.get(lines);
+    if (known.has(at)) return known.get(at);
     let start = at - 1;
     let end = at - 1;
     while (start > 0 && dataRow(lines[start - 1])) start--;
     while (end < lines.length - 1 && dataRow(lines[end + 1])) end++;
-    return lines.slice(start, end + 1).map(key);
+    const rows = lines.slice(start, end + 1).map(key);
+    const t = { text: rows.join('\n'), sorted: [...rows].sort().join('\n') };
+    // every row of a run of data rows walks out to the same ends; a line that is not a row is kept for itself alone
+    if (dataRow(lines[at - 1])) for (let i = start; i <= end; i++) known.set(i + 1, t);
+    else known.set(at, t);
+    return t;
   };
-  const addedRows = rowLines(file.added);
+  const addedRows = new Map(); // each key's first added row, as find() gave
+  for (const x of rowLines(file.added)) if (!addedRows.has(key(x.text))) addedRows.set(key(x.text), x);
   for (const r of rowLines(file.removed)) {
-    const a = addedRows.find((x) => key(x.text) === key(r.text));
+    const a = addedRows.get(key(r.text));
     if (!a) continue;
     const before = table(file.oldLines, r.line);
     const after = table(file.newLines, a.line);
-    const sorted = (list) => [...list].sort().join('\n');
-    if (before.join('\n') !== after.join('\n') && sorted(before) === sorted(after)) {
+    if (before.text !== after.text && before.sorted === after.sorted) {
       out.push({ type: 'changed', what: 'reordered', from: truncate(key(r.text), 50) });
       break;
     }
