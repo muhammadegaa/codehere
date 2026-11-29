@@ -1230,8 +1230,13 @@ function stop(root, input) {
   const settings = [...settingsChanged(root, s), ...gitSettings];
   const removed = removedAt(root);
   const team = teamChanged(root, s);
-  // nothing is weakened now: a weakening undone and made again is shown in full, not as the same one (cold review of the short line)
-  if (known && !blind && !changed.length && !rawChanged.length && !settings.length && !removed && s.tamperShown !== undefined) delete s.tamperShown, save();
+  // nothing is weakened now: a weakening undone and made again is shown in full, not as the same one, and the agent is
+  // sent back for it again (cold reviews of the short line and of the count)
+  if (known && !blind && !changed.length && !rawChanged.length && !settings.length && !removed && (s.tamperShown !== undefined || s.tamperSent !== undefined)) {
+    delete s.tamperShown;
+    delete s.tamperSent;
+    save();
+  }
   if (known && !blind && !changed.length && !rawChanged.length && !settings.length && !removed && !team.length) quiet(); // the agent changed nothing this session: stay silent
 
   // Lines for the developer. Each is escaped as a whole, so text from the repo cannot fake a
@@ -1259,6 +1264,7 @@ function stop(root, input) {
   let findings = [];
   let weakenedIn = []; // the files the findings are in, for the short line at a later stop
   let unfiled = []; // a finding with no file (assertions removed across the diff), named in that line by its text
+  let counted = []; // each finding's text without its count, and the number of lines it was found on
   let unread = blind; // the session's diff could not be read, so weakened tests were not checked: never proven
   if (changed.length || rawChanged.length) {
     // With a record, test files are read through it alone: git's diff of a test file can be of the index (an index
@@ -1395,12 +1401,22 @@ function stop(root, input) {
     findings = events.map((e) => e.why);
     weakenedIn = [...new Set(events.filter((e) => e.file).map((e) => e.file))].sort();
     unfiled = events.filter((e) => !e.file).map((e) => e.why);
+    counted = events.map((e) => [e.text, e.times]);
   }
   const key = findings.join('|');
   // findings other than the ones last shown in full (none, once the weakening is undone) mean the next line is not the same one
   if (s.tamperShown !== undefined && s.tamperShown !== key && !unread) delete s.tamperShown;
-  if (findings.length && s.tamperReported !== key && mayBlock) {
+  // The agent is sent back once for each finding: one it was sent back for, on as many lines or fewer, is not new, so
+  // keeping one of two skips with a reason does not send it back again (cold review of the count).
+  const sent = isMap(s.tamperSent) ? s.tamperSent : {};
+  // A finding gone from a diff that was read is forgotten, so it is new if it comes back: the one "assertions removed"
+  // text would otherwise hide a later removal in another file (cold review of the count, round 3).
+  if (!unread) for (const text of Object.keys(sent)) if (!counted.some(([t]) => t === text)) delete sent[text];
+  const fresh = counted.some(([text, n]) => !(Object.hasOwn(sent, text) && sent[text] >= n));
+  if (findings.length && fresh && mayBlock) {
     s.tamperReported = key;
+    for (const [text, n] of counted) sent[text] = Math.max(Object.hasOwn(sent, text) ? sent[text] : 0, n);
+    s.tamperSent = sent;
     s.stopBlocks++;
     save();
     sendAgentBack(

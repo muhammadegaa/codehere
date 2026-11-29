@@ -692,10 +692,13 @@ export function tamperEvents(nameStatus, diff, { read, tests, testFiles, command
   // CI files at the repo's top: with Codehere set up in a subfolder, a path from root that starts with up/ (round 12)
   const isCi = ciFileIn(up);
   const events = [];
-  const seen = new Set();
+  // A finding made again on another line of the diff is counted, not dropped, so a second skip in the same file is new
+  // (cold review of the short repeat line). The overlapping pieces of one long line are one line.
+  const seen = new Map();
+  let diffLine = 0;
   const add = (kind, file, why) => {
-    if (seen.has(why)) return;
-    seen.add(why);
+    if (seen.has(why)) return void seen.get(why).add(diffLine);
+    seen.set(why, new Set([diffLine]));
     events.push({ kind, file, why });
   };
   const ext = (f) => (f.match(/\.[^./]+$/) || [''])[0];
@@ -1136,6 +1139,7 @@ export function tamperEvents(nameStatus, diff, { read, tests, testFiles, command
   let movedPlus = new Map();
   const inHunk = hunkReader();
   for (const line of diff.split('\n')) {
+    diffLine++;
     const body = inHunk(line);
     if (!body && line.startsWith('+++ ')) {
       current = unquotePath(line.slice(4).replace(/\t$/, '')).replace(/^b\//, ''); // git ends a path holding a space with a tab
@@ -1314,8 +1318,15 @@ export function tamperEvents(nameStatus, diff, { read, tests, testFiles, command
       }
     }
   }
-  if (removedAsserts - addedAsserts >= 2) {
-    add(WEAKENED, undefined, `${removedAsserts - addedAsserts} assertions removed from test files`);
+  const lost = removedAsserts - addedAsserts;
+  if (lost >= 2) add(WEAKENED, undefined, `${lost} assertions removed from test files`);
+  // each finding also keeps its text without the count, and the count, so the finish check can tell a count that went up
+  for (const e of events) {
+    e.text = e.why;
+    e.times = seen.get(e.why).size;
+    if (e.times > 1) e.why += ` (${e.times} times)`;
+    // the one finding with no file says its number in its own words; apart from them, a number that went down is not new
+    if (e.text === `${lost} assertions removed from test files`) [e.text, e.times] = ['assertions removed from test files', lost];
   }
   return events;
 }
