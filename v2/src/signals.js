@@ -693,14 +693,19 @@ export function tamperEvents(nameStatus, diff, { read, tests, testFiles, command
   const isCi = ciFileIn(up);
   const events = [];
   // A finding made again on another line of the diff is counted, not dropped, so a second skip in the same file is new
-  // (cold review of the short repeat line). The overlapping pieces of one long line are one line.
+  // (cold review of the short repeat line). The overlapping pieces of one long line are one line. A rule that reads a
+  // whole file names its own place: a line of the file, or a value of a config (round 5 of the cold review of the count).
   const seen = new Map();
   let diffLine = 0;
-  const add = (kind, file, why) => {
-    if (seen.has(why)) return void seen.get(why).add(diffLine);
-    seen.set(why, new Set([diffLine]));
+  const add = (kind, file, why, where = diffLine) => {
+    if (seen.has(why)) return void seen.get(why).add(where);
+    seen.set(why, new Set([where]));
     events.push({ kind, file, why });
   };
+  // These kinds are one finding per file and kind, named by the first; each one on another line adds to its count, so
+  // one made again after a send-back is new.
+  const firstWhy = new Map();
+  const addTo = (group, kind, file, why, where) => add(kind, file, firstWhy.get(group) ?? (firstWhy.set(group, why), why), where);
   const ext = (f) => (f.match(/\.[^./]+$/) || [''])[0];
   // A rename to another code extension (.mjs to .ts) is a migration when tests the repo already had use that
   // extension, or other tests made the same move in this change. A lone test moved to one may stop running:
@@ -903,6 +908,10 @@ export function tamperEvents(nameStatus, diff, { read, tests, testFiles, command
       const e = out.get(key) || out.set(key, { option, where, script, values: new Map() }).get(key);
       for (const v of new Set(values.map((x) => normK(option, x)))) e.values.set(v, (e.values.get(v) || 0) + 1);
     };
+    // filterValues reads every value an option has in its text, so each option is read once per script or line: two
+    // values in one script counted as four once each value added was counted (round 5 of the cold review of the count)
+    // (a config key's values are read from where it stands, so each one is kept: round 2)
+    const eachOption = (found) => found.filter((f, i) => f.where === "by the test runner's config" || found.findIndex((g) => g.option === f.option && g.script === f.script) === i);
     if (/(^|\/)package\.json$/.test(file)) {
       let pkg = null;
       try {
@@ -910,12 +919,12 @@ export function tamperEvents(nameStatus, diff, { read, tests, testFiles, command
       } catch {}
       if (!pkg || typeof pkg !== 'object') {
         // not JSON, an edit half done: line by line
-        for (const line of lines) for (const f of filtersOn(file, `+${line}`)) put(f.option, f.where, f.script, filterValues(f).length ? filterValues(f) : ['']);
+        for (const line of lines) for (const f of eachOption(filtersOn(file, `+${line}`))) put(f.option, f.where, f.script, filterValues(f).length ? filterValues(f) : ['']);
         return out;
       }
       for (const [name, script] of Object.entries(pkg.scripts || {})) {
         if (typeof script !== 'string' || !/^test(:|$)/.test(name)) continue;
-        for (const f of filtersOn.script(name, script)) put(f.option, f.where, name, filterValues(f).length ? filterValues(f) : ['']);
+        for (const f of eachOption(filtersOn.script(name, script))) put(f.option, f.where, name, filterValues(f).length ? filterValues(f) : ['']);
       }
       // jest's own keys, and the same keys in each of jest's projects (round 16)
       const jest = (o) => {
@@ -1098,9 +1107,9 @@ export function tamperEvents(nameStatus, diff, { read, tests, testFiles, command
       for (const [key, f] of after) {
         const had = before.get(key)?.values || new Map();
         // set in more places than at the start (round 16); no -k is let off as narrower: that rule had holes in rounds
-        // 17 to 19, so a -k narrowed back is a named false send-back
-        const added = [...f.values].some(([v, n]) => n > (had.get(v) || 0));
-        if (added && (f.script == null || f.script === 'tox' || runsTests(f.script, file))) add(SKIPPED, file, `tests were left out ${f.where} (${f.option}) in ${file}`);
+        // 17 to 19, so a -k narrowed back is a named false send-back. Each place a value is set beyond the start counts.
+        const added = [...f.values].flatMap(([v, n]) => Array.from({ length: Math.max(0, n - (had.get(v) || 0)) }, (_, k) => `${file}\0${key}\0${v}\0${k}`));
+        if (added.length && (f.script == null || f.script === 'tox' || runsTests(f.script, file))) for (const at of added) add(SKIPPED, file, `tests were left out ${f.where} (${f.option}) in ${file}`, at);
       }
     }
     for (const { file, body } of byFile) {
@@ -1123,6 +1132,10 @@ export function tamperEvents(nameStatus, diff, { read, tests, testFiles, command
   let removed = new Set(); // this file's removed assertions, to spot one coming back as a comment
   let removedShapes = new Map(); // this file's removed assertions by shape, to spot a changed expected value
   let removedValueChecks = new Map(); // this file's removed value checks by subject, to spot a weakened one
+  // A changed expected value and a weakened check are one finding per file, by both readers: the line reader pairs an
+  // added line with the last removed one of its shape or subject, which can be one an honest edit or a formatter left, or
+  // another test's, so counting the pairs sent honest work back again (rounds 1 to 4 of the review of the count; a fix
+  // that read formatting out was shelved after four rounds of its own, 1 Dec)
   const changedIn = new Set(); // one changed-value finding per file
   let newLine = 0; // the line number in the file as it is now, from the hunk headers
   let fileLines = []; // this file's lines from the diff (added and context), by line number, for the audit
@@ -1295,7 +1308,6 @@ export function tamperEvents(nameStatus, diff, { read, tests, testFiles, command
   // Expected values, replaced tests and test data, by the rules ported from noskip (src/noskip.js). They need
   // the files as they are now, so only the finish check runs them.
   if (read) {
-    const replacedIn = new Set();
     const WORDS = {
       expected: (c) => `an expected value was changed in ${c.file} (${c.from} → ${c.to})`,
       call: (c) => `the call a test checks was changed and its expected value kept in ${c.file} (${c.from} → ${c.to})`,
@@ -1304,12 +1316,20 @@ export function tamperEvents(nameStatus, diff, { read, tests, testFiles, command
       dropped: (c) => `a case was removed from a test list in ${c.file} (${c.from})`,
       reordered: (c) => `test data was reordered in ${c.file} (${c.from} moved)`,
     };
-    for (const c of testChanges(diff, { read, isTestFile })) {
-      if (c.type === 'skipped') add(SKIPPED, c.file, `a test that already existed was given a skip option in ${c.file} ("${c.from}")`);
+    const replacedIn = new Set(); // one replaced-test finding per file
+    for (const [i, c] of testChanges(diff, { read, isTestFile }).entries()) {
+      // a skip option counts by its line, a dropped case by its list and a reordered table by its table. A replaced test
+      // is one finding per file: a renamed test reads as one, and counted one by one, a rename on each turn sent the
+      // agent back at every stop (round 5 of the review of the count). A changed or weakened assertion is one finding
+      // per file, shared with the line reader.
+      const where = c.old ? `${c.file}<${c.old}${c.list != null ? `.${c.list}` : ''}` : c.line ? `${c.file}:${c.line}` : `${c.file}#${i}`;
+      if (c.type === 'skipped') add(SKIPPED, c.file, `a test that already existed was given a skip option in ${c.file} ("${c.from}")`, where);
       else if (c.type === 'replaced') {
         if (!replacedIn.has(c.file)) add(REPLACED, c.file, `a test was replaced by a different one in ${c.file} ("${c.from}" → "${c.to}"${c.where ? ` in ${c.where}` : ''})`);
         replacedIn.add(c.file);
-      } else if (c.type === 'weakened') {
+      }
+      else if (c.what === 'dropped' || c.what === 'reordered') addTo(`${c.what}\0${c.file}`, EXPECTED, c.file, WORDS[c.what](c), where);
+      else if (c.type === 'weakened') {
         if (!weakenedIn.has(c.file)) add(WEAKENED, c.file, `an assertion was weakened in ${c.file} (${c.from} became ${c.to})`);
         weakenedIn.add(c.file);
       } else {

@@ -647,7 +647,7 @@ function tableChanges(file) {
       const after = inlineLists(a.text);
       before.lists.forEach((items, i) => {
         const gone = dropped(items, after.lists[i]);
-        if (gone) out.push({ type: 'changed', what: 'dropped', from: truncate(gone.join(', '), 40) });
+        if (gone) out.push({ type: 'changed', what: 'dropped', from: truncate(gone.join(', '), 40), old: r.line, list: i });
       });
     }
   }
@@ -673,14 +673,17 @@ function tableChanges(file) {
   };
   const addedRows = new Map(); // each key's first added row, as find() gave
   for (const x of rowLines(file.added)) if (!addedRows.has(key(x.text))) addedRows.set(key(x.text), x);
+  // each table reordered counts once, so a second one reordered after a send-back is new (round 5 of the cold review
+  // of the count)
+  const reordered = new Set();
   for (const r of rowLines(file.removed)) {
     const a = addedRows.get(key(r.text));
     if (!a) continue;
     const before = table(file.oldLines, r.line);
     const after = table(file.newLines, a.line);
-    if (before.text !== after.text && before.sorted === after.sorted) {
-      out.push({ type: 'changed', what: 'reordered', from: truncate(key(r.text), 50) });
-      break;
+    if (!reordered.has(before) && before.text !== after.text && before.sorted === after.sorted) {
+      reordered.add(before);
+      out.push({ type: 'changed', what: 'reordered', from: truncate(key(r.text), 50), old: r.line });
     }
   }
   return out;
@@ -750,6 +753,9 @@ function undo(newLines, hunks) {
   return old;
 }
 
+// no backslash alone: a run of them backtracked (round 2); within one line: a quote left open in a comment took in the
+// next test's name, and a skip option given to that test was not found (round 5)
+const CALL_NAME = /\b(?:it|test|describe|suite|specify)(?:\.\w+)*\s*\(\s*(['"`])((?:\\.|(?!\1)[^\\\n])*)\1/g;
 const OPTIONS_SKIP = /\b(?:it|test|describe|suite|specify)\s*\(\s*(['"`])((?:\\.|(?!\1).)*)\1\s*,\s*\{[^}]*\b(?:skip|todo)\b(?!\s*:\s*(?:false|null|undefined|0)\b)/;
 const lineOfIndex = (text, index) => text.slice(0, index).split('\n').length;
 
@@ -847,16 +853,18 @@ export function testChanges(diff, { read, isTestFile }) {
   }
 
   // A skip option added to a test that already existed: test('name', { skip }, fn). New tests use the same
-  // option to declare what they need (`{ skip: !hasCrypto }`), so a test whose name is new does not count.
+  // option to declare what they need (`{ skip: !hasCrypto }`), so a test whose name is new does not count: the name of a
+  // test call in the file as it was, read once per file, not any text that holds it ('parses' is not 'parses dates').
+  // Each one counts, so a second given after a send-back is new (round 5 of the cold review of the count).
   for (const file of files) {
     if (languageOf(file.path) !== 'js' || file.oldText == null) continue;
     const before = new Set(file.removed.map((r) => normalizeLine(r.text)));
+    let names = null;
     for (const a of file.added) {
       const m = OPTIONS_SKIP.exec(a.text);
-      if (m && !isCommentLine(a.text) && !before.has(normalizeLine(a.text)) && file.oldText.includes(m[2])) {
-        changes.push({ type: 'skipped', file: file.path, what: 'skipped', from: truncate(m[2], 50) });
-        break;
-      }
+      if (!m || isCommentLine(a.text) || before.has(normalizeLine(a.text))) continue;
+      names ??= new Set([...file.oldText.matchAll(CALL_NAME)].map((n) => n[2]));
+      if (names.has(m[2])) changes.push({ type: 'skipped', file: file.path, what: 'skipped', from: truncate(m[2], 50), line: a.line });
     }
   }
 

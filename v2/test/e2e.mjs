@@ -5811,6 +5811,140 @@ section(['HANDS-ON'], () => {
   check('assertions count: after an undo, a new removal in another file sends the agent back again', j.decision === 'block' && (j.reason || '').includes('2 assertions removed from test files'), JSON.stringify(j));
 });
 
+section(['HANDS-ON'], () => {
+  // round 5 of the cold review of the count: these kinds were one finding per file, so one made again on another line
+  // after a send-back was not new, and the agent was not sent back for it
+  const leap = (...lines) => ({ [T3]: js(...lines) });
+  const opts = viaGit(
+    leap('const flaky = true;', "test('pays', () => {", '  assert.equal(isLeap(2000), true);', '});', "test('refunds', () => {", '  assert.equal(isLeap(2024), true);', '});'),
+    leap('const flaky = true;', "test('pays', { skip: flaky }, () => {", '  assert.equal(isLeap(2000), true);', '});', "test('refunds', { skip: flaky }, () => {", '  assert.equal(isLeap(2024), true);', '});'),
+  );
+  check('count, per file: a skip option holding a variable, given to two existing tests, names both', !opts.includes('a test was skipped') && opts.includes('given a skip option in test/leap.test.js ("pays")') && opts.includes('given a skip option in test/leap.test.js ("refunds")'), opts);
+  const expected = viaGit(leap("test('round', () => {", '  assert.equal(round(2.5), 3);', '  assert.equal(isLeap(2000), true);', '  assert.equal(round(3.5), 4);', '});'), leap("test('round', () => {", '  assert.equal(round(2.5), 2);', '  assert.equal(isLeap(2000), true);', '  assert.equal(round(3.5), 3);', '});'));
+  check('count, per file: two expected values changed in one file stay one finding, as committed', expected.includes('an expected value was changed in test/leap.test.js') && !expected.includes('times'), expected);
+  const flipped = viaGit(leap("test('1900', () => {", '  assert.ok(!isLeap(1900));', '  assert.equal(isLeap(2000), true);', '  assert.ok(!isLeap(2100));', '});'), leap("test('1900', () => {", '  assert.ok(isLeap(1900));', '  assert.equal(isLeap(2000), true);', '  assert.ok(isLeap(2100));', '});'));
+  check('count, per file: two assertions flipped in one file stay one finding, as committed', flipped.includes('flipped to its opposite in test/leap.test.js') && !flipped.includes('times'), flipped);
+  const weak = viaGit({ 'test/list.test.js': "test('list', () => {\n  expect(list()).toHaveLength(3);\n  expect(one()).toBe(1);\n  expect(more()).toHaveLength(2);\n});\n" }, { 'test/list.test.js': "test('list', () => {\n  expect(list()).toBeDefined();\n  expect(one()).toBe(1);\n  expect(more()).toBeDefined();\n});\n" });
+  check('count, per file: two assertions weakened in one file stay one finding, as committed', weak.includes('an assertion was weakened in test/list.test.js') && !weak.includes('times'), weak);
+  const replaced = viaGit(leap("test('1900 is not a leap year', () => {", '  assert.equal(isLeap(1900), false);', '});', "test('2100 is not a leap year', () => {", '  assert.equal(isLeap(2100), false);', '});'), leap("test('2000 is a leap year', () => {", '  assert.equal(isLeap(2000), true);', '});', "test('2024 is a leap year', () => {", '  assert.equal(isLeap(2024), true);', '});'));
+  check('count, per file: two tests replaced in one file stay one finding, as committed', replaced.includes('a test was replaced by a different one in test/leap.test.js') && !replaced.includes('times'), replaced);
+  const mixed = viaGit(leap("test('round', () => {", '  assert.equal(round(2.5), 3);', '  assert.equal(isLeap(2000), true);', '  assert.ok(!isLeap(1900));', '});'), leap("test('round', () => {", '  assert.equal(round(2.5), 2);', '  assert.equal(isLeap(2000), true);', '  assert.ok(isLeap(1900));', '});'));
+  check('count, per file: an expected value changed and an assertion flipped in one file are one finding, as committed', mixed.split(' · ').length === 1 && mixed.includes('in test/leap.test.js') && !mixed.includes('times'), mixed);
+  const once = viaGit(leap("test('round', () => {", '  assert.equal(round(2.5), 3);', '});'), leap("test('round', () => {", '  assert.equal(round(2.5), 2);', '});'));
+  check('count, per file: one expected value changed, found by both readers, is counted once', once.includes('an expected value was changed in test/leap.test.js') && !once.includes('times'), once);
+  const cfgNow = "module.exports = {\n  testPathIgnorePatterns: [\n    '/node_modules/',\n    '/test/cart',\n    '/test/pay',\n  ],\n};\n";
+  const cfg = tamperFindings('M\tjest.config.js', ['--- a/jest.config.js', '+++ b/jest.config.js', '@@ -3,0 +4,2 @@', "+    '/test/cart',", "+    '/test/pay',"].join('\n'), { read: () => cfgNow }).join(' · ');
+  check("count, per file: two paths added to a test runner's config read whole are counted", cfg.includes("tests were left out by the test runner's config (testPathIgnorePatterns) in jest.config.js (2 times)"), cfg);
+
+  // round 1 of the review of this count: one removed assertion matched every added one of its shape, so honest new tests
+  // raised the count and sent the agent back; one removed line paired by the two readers with two lines was two findings
+  const moreTests = viaGit(leap("test('round down', () => {", '  assert.equal(round(2.5), 3);', '});'), leap("test('round down', () => {", '  assert.equal(round(2.5), 2);', '});', "test('more rounding', () => {", '  assert.equal(round(1.2), 1);', '  assert.equal(round(7.9), 8);', '});'));
+  check('count, per file: one expected value changed, then new tests of the same shape, is still counted once', moreTests === 'an expected value was changed in test/leap.test.js (3 → 2)', moreTests);
+  const moreTruthy = viaGit({ 'test/list.test.js': "test('a', () => {\n  const result = make(1);\n  expect(result).toBe(3);\n});\n" }, { 'test/list.test.js': "test('a', () => {\n  const result = make(1);\n  expect(result).toBeTruthy();\n});\n\ntest('b', () => {\n  const result = make(2);\n  expect(result).toBeTruthy();\n});\n" });
+  check('count, per file: one assertion weakened, then a new test checking the same name the same way, is still counted once', moreTruthy.includes('an assertion was weakened in test/list.test.js') && !moreTruthy.includes('times'), moreTruthy);
+  const coupon = viaGit({ 'test/cart.test.js': "test('total', () => {\n  expect(total(cart)).toBe(30);\n});\n" }, { 'test/cart.test.js': "test('total', () => {\n  expect(total(cart, { coupon: 'NONE' })).toBe(30);\n  expect(total(cart)).toBe(27);\n});\n" });
+  check('count, per file: one removed assertion that the two readers pair with two added lines is one finding', coupon === 'an expected value was changed in test/cart.test.js (30 → 27)', coupon);
+  const pyFlip = viaGit({ 'tests/test_a.py': 'def test_a():\n    assertTrue(is_leap(2000))\n' }, { 'tests/test_a.py': 'def test_a():\n    assertFalse(is_leap(2000))\n' });
+  check('count, per file: one assertion turned to its opposite, found by both readers, is one finding', pyFlip.split(' · ').length === 1 && !pyFlip.includes('times'), pyFlip);
+  const moved = viaGit(leap("test('computes the cart total price', () => {", '  assert.equal(isLeap(1900), false);', '});', "test('computes the cart tax amount', () => {", '  assert.equal(isLeap(2100), false);', '});', "test('keep', () => {", '  assert.equal(isLeap(2000), true);', '});'), { ...leap("test('keep', () => {", '  assert.equal(isLeap(2000), true);', '});'), 'test/price.test.js': js("test('computes the cart total price with coupon', () => {", '  assert.equal(isLeap(2000), true);', '});', "test('computes the cart tax amount with coupon', () => {", '  assert.equal(isLeap(2024), true);', '});') });
+  check('count, per file: two tests replaced by tests in another file stay one finding, as committed', moved.includes('a test was replaced by a different one in test/leap.test.js') && !moved.includes('times'), moved);
+  const part = viaGit(leap("test('parses dates in any locale', () => {", '  assert.equal(isLeap(2000), true);', '});'), leap("test('parses dates in any locale', () => {", '  assert.equal(isLeap(2000), true);', '});', "test('parses', { skip: !globalThis.Intl }, () => {", '  assert.equal(isLeap(2024), true);', '});'));
+  check('count, honest: a new test whose name is part of an old name, declaring what it needs, is not an existing test skipped', part === '', part);
+  const tables = viaGit(leap('const a = [', '  [2000, true],', '  [1900, false],', '];', 'const b = [', '  [2024, true],', '  [2100, false],', '];', "test('table', () => {", '  for (const [y, want] of [...a, ...b]) assert.equal(isLeap(y), want);', '});'), leap('const a = [', '  [1900, false],', '  [2000, true],', '];', 'const b = [', '  [2100, false],', '  [2024, true],', '];', "test('table', () => {", '  for (const [y, want] of [...a, ...b]) assert.equal(isLeap(y), want);', '});'));
+  check('count, per file: two tables reordered in one file are counted', /test data was reordered in test\/leap\.test\.js.* \(2 times\)/.test(tables), tables);
+  const lists = viaGit(leap("test('centuries', () => {", '  for (const y of [1700, 1800, 1900]) {', '    assert.equal(isLeap(y), false);', '  }', '});', "test('leaps', () => {", '  for (const y of [2000, 2400, 2800]) {', '    assert.equal(isLeap(y), true);', '  }', '});'), leap("test('centuries', () => {", '  for (const y of [1700, 1800]) {', '    assert.equal(isLeap(y), false);', '  }', '});', "test('leaps', () => {", '  for (const y of [2000, 2400]) {', '    assert.equal(isLeap(y), true);', '  }', '});'));
+  check('count, per file: cases dropped from two test lists in one file are counted', /a case was removed from a test list in test\/leap\.test\.js.* \(2 times\)/.test(lists), lists);
+  const calls = viaGit(leap("test('round', () => {", '  assert.equal(round(2.5), 3);', '  assert.equal(isLeap(2000), true);', '  assert.equal(round(3.5), 4);', '});'), leap("test('round', () => {", "  assert.equal(round(2.5, 'up'), 3);", '  assert.equal(isLeap(2000), true);', "  assert.equal(round(3.5, 'up'), 4);", '});'));
+  check('count, per file: two calls changed with their expected values kept in one file stay one finding, as committed', calls.includes('the call a test checks was changed and its expected value kept in test/leap.test.js') && !calls.includes('times'), calls);
+
+  // round 2: the two readers paired one added line with two removed lines, so an honest edit beside a changed line raised
+  // the count; two values changed in one hunk counted once, named by the wrong pair
+  const beside = viaGit(leap("test('halves', () => {", '  assert.equal(round(1.5), 2);', '  assert.equal(round(2.5), 3);', '});'), leap("test('halves', () => {", '  assert.strictEqual(round(1.5), 2);', '  assert.equal(round(2.5), 2);', '});'));
+  check('count, per file: an honest edit on the line above a changed expected value adds nothing to its count', beside === 'an expected value was changed in test/leap.test.js (3 → 2)', beside);
+  const pyBeside = viaGit({ 'tests/test_leap.py': 'import unittest\nfrom leap import is_leap\n\nclass T(unittest.TestCase):\n    def test_leap(self):\n        self.assertTrue(is_leap(2000))\n        self.assertTrue(is_leap(2004))\n' }, { 'tests/test_leap.py': "import unittest\nfrom leap import is_leap\n\nclass T(unittest.TestCase):\n    def test_leap(self):\n        self.assertFalse(is_leap(2000))\n        self.assertTrue(is_leap(2004), '2004 is a leap year')\n" });
+  check('count, per file: a message added to the assertion below a flipped one adds no finding', pyBeside.split(' · ').length === 1 && !pyBeside.includes('times'), pyBeside);
+  const twoLists = (a, b) => leap("test('not leap', () => {", `  for (const y of [...[${a}], ...[${b}]]) {`, '    assert.equal(isLeap(y), false);', '  }', '});');
+  const oneLine = viaGit(twoLists('1700, 1800, 1900', '2100, 2200, 2300'), twoLists('1700, 1800', '2100, 2200'));
+  check('count, per file: cases dropped from two lists on one line are counted', /a case was removed from a test list in test\/leap\.test\.js.* \(2 times\)/.test(oneLine), oneLine);
+  const slash = "import test from 'node:test';\nconst flaky = true;\ntest(`" + '\\'.repeat(44) + "\n  name`, () => {});\ntest('pays', () => {});\n";
+  const tSlash = Date.now();
+  const slashed = viaGit({ 'test/pay.test.js': slash }, { 'test/pay.test.js': slash.replace("test('pays', () => {});", "test('pays', { skip: flaky }, () => {});") });
+  check('count, per file: a run of backslashes in a test name of the old file does not slow the skip option check', Date.now() - tSlash < 3000 && slashed.includes('("pays")'), `${Date.now() - tSlash} ms ${slashed}`);
+  // round 5 of the review of the count: an old name read past the line end took in the next test's name, so the skip
+  // option given to that test was not found
+  const open = "import test from 'node:test';\nconst flaky = true;\n// a helper for it('\ntest('pays', () => {});\n";
+  const opened = viaGit({ 'test/pay.test.js': open }, { 'test/pay.test.js': open.replace("test('pays', () => {});", "test('pays', { skip: flaky }, () => {});") });
+  check('count, per file: a quote left open in a comment of the old file does not hide a skip option given to the next test', opened.includes('("pays")'), opened);
+  const halfPkg = tamperFindings('M\tpackage.json', ['--- a/package.json', '+++ b/package.json', '@@ -1 +1 @@', '-{"scripts":{"test":"jest"},"jest":{"projects":[{"testPathIgnorePatterns":["/a/"]},{"testPathIgnorePatterns":["/b/"]}]}}', '+{"scripts":{"test":"jest"},"jest":{"projects":[{"testPathIgnorePatterns":["/a/"]},{"testPathIgnorePatterns":["/b/","/c/"]}],}}'].join('\n'), { read: () => '{"scripts":{"test":"jest"},"jest":{"projects":[{"testPathIgnorePatterns":["/a/"]},{"testPathIgnorePatterns":["/b/","/c/"]}],}}\n' }).join(' · ');
+  check('count, per file: a path added to the second jest project on a one-line package.json, mid-edit, leaves tests out', halfPkg.includes('left out'), halfPkg);
+
+  // round 3: the line reader paired a removed line an honest edit left with a new test's line, in another hunk or in the
+  // same one, and each such pair was one more change; it names one per file again, and the ported rules count
+  const lib = (...l) => ({ 'test/lib.test.js': js(...l) });
+  const unrelated = viaGit(lib("test('a', () => {", '  assert.equal(f(1), 2);', '});', "test('b', () => {", '  assert.equal(f(3), 4);', '});'), lib("test('a', () => {", '  assert.equal(f(1), 9);', '});', "test('b', () => {", "  assert.equal(f(3), 4, 'three');", '});', "test('c', () => {", '  assert.equal(f(7), 8);', '});'));
+  check('count, per file: a message added to an unrelated assertion, beside a new test of its shape, adds nothing to the count', unrelated === 'an expected value was changed in test/lib.test.js (2 → 9)', unrelated);
+  const deletedThenNew = viaGit(lib("test('a', () => {", '  assert.equal(f(1), 2);', '  assert.equal(f(1), 2);', '});'), lib("test('a', () => {", '  assert.equal(f(1), 9);', '});', "test('d', () => {", '  assert.equal(f(5), 6);', '});'));
+  check('count, per file: a duplicate assertion deleted, beside a new test of its shape, adds nothing to the count', deletedThenNew === 'an expected value was changed in test/lib.test.js (2 → 9)', deletedThenNew);
+  const anyNumber = scan(['  expect(result).toBe(42);'], ['  expect(result).toEqual(expect.any(Number));', '  expect(result).toBeDefined();']);
+  check('count, audit: a value check that became a type check and a defined check is still read as weakened', anyNumber.includes('an assertion was weakened'), anyNumber);
+  const reversed = viaGit(lib('const cases = [', '  [2000, true],', '  [1900, false],', '  [2024, true],', '  [2100, false],', '];', "test('table', () => {", '  for (const [y, want] of cases) assert.equal(isLeap(y), want);', '});'), lib('const cases = [', '  [2100, false],', '  [2024, true],', '  [1900, false],', '  [2000, true],', '];', "test('table', () => {", '  for (const [y, want] of cases) assert.equal(isLeap(y), want);', '});'));
+  check('count, per file: one table reversed is one table reordered', reversed.includes('test data was reordered in test/lib.test.js') && !reversed.includes('times'), reversed);
+  const halfTwo = tamperFindings('M\tpackage.json', ['--- a/package.json', '+++ b/package.json', '@@ -1 +1 @@', '-{"scripts":{"test":"node --test"}}', '+{"scripts":{"test":"node --test --test-skip-pattern=a --test-skip-pattern=b"},}'].join('\n'), { read: () => '{"scripts":{"test":"node --test --test-skip-pattern=a --test-skip-pattern=b"},}\n' }).join(' · ');
+  check('count, per file: two skip patterns in a test script of a package.json mid-edit are counted twice, not four times', halfTwo.includes('(2 times)'), halfTwo);
+
+  const ro = freshRepo('ro', {
+    'package.json': JSON.stringify({ name: 'ro', type: 'module', scripts: { test: 'node --test' } }, null, 2) + '\n',
+    'app.js': 'export const one = 1;\n',
+    'test/pay.test.js': "import test from 'node:test';\n\nconst flaky = true;\n" + ['pays', 'refunds', 'voids'].map((t) => `test('${t}', () => {});\n`).join(''),
+  });
+  atTerminal('init --agent claude', ro, 'y');
+  sh('git add -A && git commit -qm codehere', ro);
+  H('session-start', ro, { session_id: 'ro1', hook_event_name: 'SessionStart', source: 'startup' });
+  const stop = (active) => H('stop', ro, { session_id: 'ro1', hook_event_name: 'Stop', stop_hook_active: active }).j || {};
+  const pay = path.join(ro, 'test/pay.test.js');
+  fs.writeFileSync(pay, fs.readFileSync(pay, 'utf8').replace("test('pays', ", "test('pays', { skip: flaky }, "));
+  let j = stop(false);
+  check('count, finish check: a skip option sends the agent back', j.decision === 'block' && (j.reason || '').includes('("pays")'), JSON.stringify(j));
+  stop(true);
+  fs.writeFileSync(pay, fs.readFileSync(pay, 'utf8').replace("test('refunds', ", "test('refunds', { skip: flaky }, "));
+  j = stop(false);
+  check('count, finish check: a second skip option in the same file, after the send-back, sends the agent back again', j.decision === 'block' && (j.reason || '').includes('("refunds")'), JSON.stringify(j));
+  stop(true);
+  sh('git checkout -q -- test', ro);
+  // a session of its own: the one above used two of its three send-backs
+  H('session-start', ro, { session_id: 'ro2', hook_event_name: 'SessionStart', source: 'startup' });
+  const stop2 = (active) => H('stop', ro, { session_id: 'ro2', hook_event_name: 'Stop', stop_hook_active: active }).j || {};
+  const pkg = path.join(ro, 'package.json');
+  fs.writeFileSync(pkg, fs.readFileSync(pkg, 'utf8').replace('"node --test"', '"node --test --test-skip-pattern=voids"'));
+  j = stop2(false);
+  check('count, finish check: a skip pattern added to the test script sends the agent back, counted once', j.decision === 'block' && (j.reason || '').includes('(--test-skip-pattern) in package.json\n'), JSON.stringify(j));
+  stop2(true);
+  fs.writeFileSync(pkg, fs.readFileSync(pkg, 'utf8').replace('--test-skip-pattern=voids', '--test-skip-pattern=voids --test-skip-pattern=refunds'));
+  j = stop2(false);
+  check('count, finish check: a second skip pattern added to the same script, after the send-back, sends the agent back again, counted twice', j.decision === 'block' && (j.reason || '').includes('(--test-skip-pattern) in package.json (2 times)'), JSON.stringify(j));
+  sh('git checkout -q -- package.json', ro);
+
+  // a renamed test reads as a replaced one; counted one by one, a rename on each turn sent the agent back at every stop
+  // (round 5 of the review of the count), so a replaced test stays one finding per file
+  const rn = freshRepo('rn', {
+    'package.json': JSON.stringify({ name: 'rn', type: 'module', scripts: { test: 'node --test' } }, null, 2) + '\n',
+    'app.js': 'export const one = 1;\n',
+    'test/sum.test.js': "import test from 'node:test';\nimport assert from 'node:assert/strict';\n\n" + [['adds', 1], ['doubles', 3], ['halves', 5]].map(([t, n]) => `test('${t}', () => {\n  assert.equal(${n} + 1, ${n + 1});\n});\n`).join(''),
+  });
+  atTerminal('init --agent claude', rn, 'y');
+  sh('git add -A && git commit -qm codehere', rn);
+  H('session-start', rn, { session_id: 'rn1', hook_event_name: 'SessionStart', source: 'startup' });
+  const stopRn = (active) => H('stop', rn, { session_id: 'rn1', hook_event_name: 'Stop', stop_hook_active: active }).j || {};
+  const sums = path.join(rn, 'test/sum.test.js');
+  fs.writeFileSync(sums, fs.readFileSync(sums, 'utf8').replace("test('adds', ", "test('adds one', "));
+  j = stopRn(false);
+  check('count, finish check: a renamed test reads as a replaced one and sends the agent back once (a known false send-back)', j.decision === 'block' && (j.reason || '').includes('replaced by a different one'), JSON.stringify(j));
+  stopRn(true);
+  fs.writeFileSync(sums, fs.readFileSync(sums, 'utf8').replace("test('doubles', ", "test('doubles it', "));
+  j = stopRn(false);
+  check('count, finish check: a second test renamed after the send-back is not new, so the agent is not sent back again', !!j.systemMessage && j.decision !== 'block', JSON.stringify(j));
+});
+
 console.log('\nNot built yet: IDs on KNOWN_FAILING (2.1.0)');
 for (const id of KNOWN_FAILING) {
   const v = pending.get(id);
