@@ -581,15 +581,18 @@ function pairing(file) {
   };
   const perHunk = new Map();
   const gone = new Map(); // a removed line whose text was added nowhere
+  const goneOf = (r) => {
+    if (!gone.has(r.line)) gone.set(r.line, !leftOf().has(normalizeLine(r.text)));
+    return gone.get(r.line);
+  };
   return {
     taken,
-    mine: (r, a) => at('old', r.line) != null && at('old', r.line) === at('now', a.line),
-    inTest: (r) => at('old', r.line) != null,
+    testOf: (side, line) => at(side, line),
+    gone: goneOf,
     same: (r, a) => {
       const [x, y] = [at('old', r.line), at('now', a.line)];
       if (x == null || y == null || x === y) return true;
-      if (!gone.has(r.line)) gone.set(r.line, !leftOf().has(normalizeLine(r.text)));
-      return gone.get(r.line);
+      return goneOf(r);
     },
     copy: (r, hunk) => {
       const t = at('old', r.line);
@@ -617,7 +620,14 @@ function tableChanges(file) {
     const used = pair.taken;
     // the hunk's added lines by shape, in order, built on first use; each shape starts past its lines already used, which
     // stay used. Walking past them for every removed line was quadratic: 16,000 lines took 6.7 s on a CI runner (26 Nov).
+    // Each shape's lines are also kept by the test they are in now, so a removed line finds a line of its own test without
+    // walking the others: after a test is renamed none is its own, and walking them all for every removed line took 3.8 s
+    // for 8,000 lines (named in the CHANGELOG, 26 Nov).
     let byShape = null;
+    const firstFree = (q) => {
+      while (q && q.next < q.xs.length && used.has(q.xs[q.next].line)) q.next++;
+      return q?.xs[q.next] ?? null;
+    };
     for (const r of hunk.removed) {
       if (moved.has(r.line)) continue;
       const before = lists(r);
@@ -625,23 +635,19 @@ function tableChanges(file) {
       if (!byShape) {
         byShape = new Map();
         for (const x of hunk.added) {
-          if (!byShape.has(shapeOf(x))) byShape.set(shapeOf(x), { xs: [], next: 0 });
-          byShape.get(shapeOf(x)).xs.push(x);
+          if (!byShape.has(shapeOf(x))) byShape.set(shapeOf(x), { all: { xs: [], next: 0 }, byTest: new Map() });
+          const kind = byShape.get(shapeOf(x));
+          kind.all.xs.push(x);
+          const test = pair.testOf('now', x.line);
+          if (!kind.byTest.has(test)) kind.byTest.set(test, { xs: [], next: 0 });
+          kind.byTest.get(test).xs.push(x);
         }
       }
-      const same = byShape.get(before.shape) ?? { xs: [], next: 0 };
-      while (same.next < same.xs.length && used.has(same.xs[same.next].line)) same.next++;
-      let [a, first] = [null, null]; // a line of its own test first (round 27), in one pass (round 28)
-      for (let k = same.next; k < same.xs.length; k++) {
-        const x = same.xs[k];
-        if (used.has(x.line) || !pair.same(r, x)) continue;
-        first ??= x;
-        if (!pair.inTest(r) || pair.mine(r, x)) {
-          a = x;
-          break;
-        }
-      }
-      a ??= first;
+      const kind = byShape.get(before.shape);
+      const test = pair.testOf('old', r.line);
+      // a line of its own test first (round 27); else the first free line it may pair with: any line once its text was
+      // added nowhere, or else one outside any test (pair.same)
+      const a = !kind ? null : test == null ? firstFree(kind.all) : (firstFree(kind.byTest.get(test)) ?? (pair.gone(r) ? firstFree(kind.all) : firstFree(kind.byTest.get(null))));
       if (!a) continue;
       used.add(a.line);
       const after = inlineLists(a.text);
@@ -757,7 +763,26 @@ function undo(newLines, hunks) {
 // next test's name, and a skip option given to that test was not found (round 5)
 const CALL_NAME = /\b(?:it|test|describe|suite|specify)(?:\.\w+)*\s*\(\s*(['"`])((?:\\.|(?!\1)[^\\\n])*)\1/g;
 const OPTIONS_SKIP = /\b(?:it|test|describe|suite|specify)\s*\(\s*(['"`])((?:\\.|(?!\1).)*)\1\s*,\s*\{[^}]*\b(?:skip|todo)\b(?!\s*:\s*(?:false|null|undefined|0)\b)/;
-const lineOfIndex = (text, index) => text.slice(0, index).split('\n').length;
+// The line a character index of a file as it is now is on. Each file's line starts are found once: splitting the file up
+// to the index, once for every replaced test, made a file of many renamed tests quadratic (32,000 lines took 3.1 s,
+// review round 1 of the renamed-test fix).
+const lineStarts = new WeakMap();
+const lineOfIndex = (file, index) => {
+  let starts = lineStarts.get(file);
+  if (!starts) {
+    const text = file.newText;
+    starts = [0];
+    for (let i = text.indexOf('\n'); i !== -1; i = text.indexOf('\n', i + 1)) starts.push(i + 1);
+    lineStarts.set(file, starts);
+  }
+  let [lo, hi] = [0, starts.length]; // the number of line starts at or before index
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (starts[mid] <= index) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+};
 
 // The changes, as { type: 'changed' | 'weakened' | 'replaced' | 'skipped', file, what, from, to }.
 // isTestFile picks the test files; read(file) returns a file as it is now, or null.
@@ -819,7 +844,7 @@ export function testChanges(diff, { read, isTestFile }) {
     const elsewhere = addedIn((x) => x !== file);
     for (const r of removed) {
       const replacement = take(own, () => true) ?? take(elsewhere, (a) => similarNames(r.name, a.name));
-      if (replacement) changes.push({ type: 'replaced', file: file.path, what: 'replaced', from: truncate(r.name, 50), to: truncate(replacement.name, 50), where: replacement.file === file ? null : replacement.file.path, line: lineOfIndex(file.newText, replacement.index) });
+      if (replacement) changes.push({ type: 'replaced', file: file.path, what: 'replaced', from: truncate(r.name, 50), to: truncate(replacement.name, 50), where: replacement.file === file ? null : replacement.file.path, line: lineOfIndex(file, replacement.index) });
       else removedIn.add(file.path);
     }
   }

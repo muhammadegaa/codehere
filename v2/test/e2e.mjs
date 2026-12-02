@@ -5560,6 +5560,37 @@ section(['R28'], () => {
   const [[smallRows], [bigRows, rowsFound]] = [regrown(500), regrown(2000)];
   check('scan, honest: a re-indented table of 2,000 rows is not sent back', rowsFound === '', rowsFound);
   check('scan: a re-indented table 4 times as long takes under 8 times as long', bigRows < 8 * Math.max(smallRows, 25), `500 rows ${smallRows} ms, 2,000 rows ${bigRows} ms`);
+  // A test renamed whose list lines all change: each removed line walked every added line of its shape for one of its own
+  // test, which after the rename none is, so 2,000 lines took 0.2 s and 8,000 took 3.8 s (named in the CHANGELOG, 26 Nov).
+  // Both ways were slow: values changed (each line's text added nowhere) and only re-indented (its text added elsewhere).
+  const renamedGrown = (n, indent, v2) => {
+    const body = (name, pad, v) => `import { test } from 'vitest';\n\ntest('${name}', () => {\n` + Array.from({ length: n }, (_, i) => `${pad}run([${i}, ${v}]);`).join('\n') + '\n});\n';
+    const after = body('new name', indent, v2);
+    const d = realDiff28('test/r.test.js', body('old name', '  ', 1), after);
+    const t = Date.now();
+    const got = tamperFindings('M\ttest/r.test.js', d, { read: () => after, tests: () => [] }).join(' · ');
+    return [Date.now() - t, got];
+  };
+  for (const [how, indent, v2] of [['whose list lines all change', '  ', 2], ['whose lines are only re-indented', '    ', 1]]) {
+    const [[small, smallFound], [big, bigFound]] = [renamedGrown(2000, indent, v2), renamedGrown(8000, indent, v2)];
+    check(`scan: a renamed test ${how}, 4 times as long, takes under 8 times as long`, big < 8 * Math.max(small, 25), `2,000 lines ${small} ms, 8,000 lines ${big} ms`);
+    check(`scan: a renamed test ${how} is still read as replaced`, smallFound.includes('a test was replaced') && bigFound.includes('a test was replaced'), `${smallFound} | ${bigFound}`);
+  }
+  // Many tests renamed: the line of each replacement was found by splitting the file up to it, once per test, so
+  // 32,000 lines took 3.1 s (review round 1 of the renamed-test fix). Timed at 4,000 and 32,000 lines: at 16,000 the old
+  // way took about 10 times as long as at 4,000, near the limit of 8 (review round 2); at 32,000 it takes about 40 times
+  // as long, and the new way about 6.
+  const manyRenamed = (n) => {
+    const file = (prefix, v) => "import { test } from 'vitest';\n\n" + Array.from({ length: n / 4 }, (_, j) => `test('${prefix} ${j}', () => {\n  run([${j}, ${v}]);\n  run([${j}, ${v} + 1]);\n});`).join('\n') + '\n';
+    const after = file('new', 2);
+    const d = realDiff28('test/m.test.js', file('old', 1), after);
+    const t = Date.now();
+    const got = tamperFindings('M\ttest/m.test.js', d, { read: () => after, tests: () => [] }).join(' · ');
+    return [Date.now() - t, got];
+  };
+  const [[smallMany, smallManyFound], [bigMany, bigManyFound]] = [manyRenamed(4000), manyRenamed(32000)];
+  check('scan: a file of many renamed tests, 8 times as long, takes under 16 times as long', bigMany < 16 * Math.max(smallMany, 25), `4,000 lines ${smallMany} ms, 32,000 lines ${bigMany} ms`);
+  check('scan: a file of many renamed tests is still read as replaced', smallManyFound.includes('a test was replaced') && bigManyFound.includes('a test was replaced'), `${smallManyFound} | ${bigManyFound}`);
 });
 
 section(['RC5'], () => {
