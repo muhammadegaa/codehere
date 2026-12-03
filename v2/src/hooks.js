@@ -67,10 +67,27 @@ function copilotFileRuns(root, event) {
   }
 }
 
-export async function runHook(event, agent) {
+const CLAUDE_EVENT = { 'session-start': 'SessionStart', prompt: 'UserPromptSubmit', 'post-tool': 'PostToolUse', stop: 'Stop' };
+
+// Whether the repo's own Claude Code settings run Codehere for this event (someone ran `codehere init`).
+function repoSettingsRun(root, name) {
+  return ['.claude/settings.json', '.claude/settings.local.json'].some((f) => {
+    try {
+      const groups = JSON.parse(readPlain(path.join(root, f))).hooks?.[name];
+      return Array.isArray(groups) && groups.some((g) => (g?.hooks || []).some((h) => typeof h?.command === 'string' && h.command.startsWith('codehere hook ')));
+    } catch {
+      return false;
+    }
+  });
+}
+
+export async function runHook(event, agent, via) {
   let input = readStdin();
   const start = input.cwd || process.env.CLAUDE_PROJECT_DIR || process.cwd();
   const root = findRoot(start);
+  // The Claude Code plugin runs these hooks in every repo. It stays quiet where Codehere is not
+  // set up, and where the repo's own settings already run Codehere for this event, so nothing runs twice.
+  if (via === 'plugin' && (!root || repoSettingsRun(root, input.hook_event_name || CLAUDE_EVENT[event]))) quiet();
   // Copilot also runs the hooks in .claude/settings.json, adding a `timestamp` Claude Code does
   // not send. When Copilot's own file runs Codehere for this event, these stay quiet so nothing
   // runs twice. Otherwise they are all Copilot has, and answer in its format.

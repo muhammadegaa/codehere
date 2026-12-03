@@ -53,13 +53,13 @@ Run by an agent, rule, lesson, help and reply print a draft; it is saved if your
 message in the chat is a plain yes. Typed in your own terminal, they save at once.
 
 Hooks (called by the agent, not by you)
-  codehere hook session-start | prompt | post-tool | stop [--agent codex|copilot]
+  codehere hook session-start | prompt | post-tool | stop [--agent codex|copilot] [--via plugin]
 `;
 
 const run = async () => {
   switch (command) {
     case 'hook':
-      return runHook(rest[0], flags.agent);
+      return runHook(rest[0], flags.agent, flags.via);
     case 'init':
       return cmd.init(flags);
     case 'approve':

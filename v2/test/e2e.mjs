@@ -5976,6 +5976,69 @@ section(['HANDS-ON'], () => {
   check('count, finish check: a second test renamed after the send-back is not new, so the agent is not sent back again', !!j.systemMessage && j.decision !== 'block', JSON.stringify(j));
 });
 
+console.log('\n29. the Claude Code plugin runs the same hooks, quiet where it is not set up, never twice');
+section(['PLUGIN'], () => {
+  const HP = (event, dir, input) => {
+    const x = spawnSync('node', [BIN, 'hook', event, '--via', 'plugin'], { cwd: dir, input: JSON.stringify({ cwd: dir, ...input }), encoding: 'utf8', env: { ...process.env, COPILOT_CLI: '' } });
+    return { code: x.status, out: x.stdout, j: x.stdout && event !== 'session-start' ? JSON.parse(x.stdout) : {} };
+  };
+  const files = {
+    'package.json': JSON.stringify({ name: 'pg', type: 'module', scripts: { test: 'node --test' } }, null, 2) + '\n',
+    'app.js': 'export const one = 1;\n',
+    'test/one.test.js': "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { one } from '../app.js';\n\ntest('one', () => {\n  assert.equal(one, 1);\n});\n",
+  };
+  const stopInput = (sid, active = false) => ({ session_id: sid, hook_event_name: 'Stop', stop_hook_active: active });
+
+  const pg0 = freshRepo('pg0', files);
+  fs.writeFileSync(path.join(pg0, 'app.js'), 'export const one = 2;\n');
+  r = HP('session-start', pg0, { session_id: 'pg0', hook_event_name: 'SessionStart', source: 'startup' });
+  const r2 = HP('stop', pg0, stopInput('pg0'));
+  check('plugin, a repo with no .codehere/: session start and stop say nothing', r.code === 0 && r.out === '' && r2.code === 0 && r2.out === '', r.out + r2.out);
+
+  // Set up for Codex only, so .codehere/ and the approval exist but no Claude Code hooks are in the repo
+  const pg1 = freshRepo('pg1', files);
+  atTerminal('init --agent codex', pg1, 'y');
+  sh('git add -A && git commit -qm codehere', pg1);
+  check('plugin setup: the repo has .codehere/ and no Claude Code settings', fs.existsSync(path.join(pg1, '.codehere')) && !fs.existsSync(path.join(pg1, '.claude/settings.json')));
+  HP('session-start', pg1, { session_id: 'pg1', hook_event_name: 'SessionStart', source: 'startup' });
+  fs.writeFileSync(path.join(pg1, 'app.js'), 'export const one = 2;\n');
+  j = HP('stop', pg1, stopInput('pg1')).j;
+  check('plugin, only the plugin runs Codehere: a failing test sends the agent back', j.decision === 'block', JSON.stringify(j));
+
+  // The same failing change in a repo where `codehere init` put the hooks in .claude/settings.json
+  const pg2 = freshRepo('pg2', files);
+  atTerminal('init --agent claude', pg2, 'y');
+  sh('git add -A && git commit -qm codehere', pg2);
+  H('session-start', pg2, { session_id: 'pg2', hook_event_name: 'SessionStart', source: 'startup' });
+  fs.writeFileSync(path.join(pg2, 'app.js'), 'export const one = 2;\n');
+  const viaPlugin = HP('stop', pg2, stopInput('pg2'));
+  check('plugin, the repo runs Codehere itself: the plugin stop hook says nothing', viaPlugin.code === 0 && viaPlugin.out === '', viaPlugin.out);
+  j = H('stop', pg2, stopInput('pg2')).j;
+  check("plugin, the repo runs Codehere itself: the repo's own stop hook still sends the agent back", j.decision === 'block', JSON.stringify(j));
+  const failInput = { session_id: 'pg2', hook_event_name: 'PostToolUseFailure', tool_name: 'Bash', tool_input: { command: 'npm test' }, tool_response: { stderr: 'AssertionError: 2 !== 1' } };
+  r = HP('post-tool', pg2, failInput);
+  check('plugin, the repo runs Codehere itself: the after-tool hook for a failed command says nothing', r.code === 0 && r.out === '', r.out);
+
+  // Hooks only in .claude/settings.local.json count as the repo running Codehere too
+  const pg3 = freshRepo('pg3', files);
+  atTerminal('init --agent claude', pg3, 'y');
+  fs.renameSync(path.join(pg3, '.claude/settings.json'), path.join(pg3, '.claude/settings.local.json'));
+  fs.writeFileSync(path.join(pg3, 'app.js'), 'export const one = 2;\n');
+  r = HP('stop', pg3, stopInput('pg3'));
+  check('plugin, hooks only in settings.local.json: the plugin stop hook says nothing', r.code === 0 && r.out === '', r.out);
+
+  // Another tool's Stop hook in the repo settings does not stop the plugin
+  const pg4 = freshRepo('pg4', files);
+  atTerminal('init --agent codex', pg4, 'y');
+  fs.mkdirSync(path.join(pg4, '.claude'), { recursive: true });
+  fs.writeFileSync(path.join(pg4, '.claude/settings.json'), JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: 'command', command: 'other-tool stop' }] }] } }));
+  sh('git add -A && git commit -qm codehere', pg4);
+  HP('session-start', pg4, { session_id: 'pg4', hook_event_name: 'SessionStart', source: 'startup' });
+  fs.writeFileSync(path.join(pg4, 'app.js'), 'export const one = 2;\n');
+  j = HP('stop', pg4, stopInput('pg4')).j;
+  check("plugin, another tool's Stop hook in the repo: the plugin still sends the agent back", j.decision === 'block', JSON.stringify(j));
+});
+
 console.log('\nNot built yet: IDs on KNOWN_FAILING (2.1.0)');
 for (const id of KNOWN_FAILING) {
   const v = pending.get(id);
