@@ -302,15 +302,17 @@ const README_MD = [
 
 export async function init(flags) {
   const names = flags.agent === undefined ? ['claude'] : String(flags.agent === true ? '' : flags.agent).split(',').map((x) => x.trim().toLowerCase());
-  if (!names.every((n) => Object.hasOwn(AGENTS, n))) {
-    console.error(`Unknown agent "${printable(flags.agent === true ? '' : flags.agent)}". Use --agent with claude, codex or copilot, or several: --agent claude,codex,copilot.`);
+  // `--agent none` writes no hook file, for the Claude Code plugin, which runs the hooks itself.
+  const none = names.length === 1 && names[0] === 'none';
+  if (!none && !names.every((n) => Object.hasOwn(AGENTS, n))) {
+    console.error(`Unknown agent "${printable(flags.agent === true ? '' : flags.agent)}". Use --agent with claude, codex or copilot, or several: --agent claude,codex,copilot. With the Codehere plugin for Claude Code, use --agent none.`);
     process.exit(1);
   }
   if (!hasGit()) {
     console.error('codehere init: git was not found on PATH. Codehere reads what the agent changed through git, so nothing was set up.');
     process.exit(1);
   }
-  const agents = [...new Set(names)].map((n) => AGENTS[n]);
+  const agents = none ? [] : [...new Set(names)].map((n) => AGENTS[n]);
   const root = process.cwd();
   // Everything init writes, checked before anything is written: a committed link anywhere on these
   // paths would send a write outside the repo.
@@ -358,6 +360,7 @@ export async function init(flags) {
   console.log('Codehere is set up.');
   console.log(`- Team brain: ${path.relative(root, p.base)}/`);
   for (const a of agents) console.log(`- ${a.name} hooks: ${a.file}`);
+  if (none) console.log('- Agent hooks: none written. The Codehere plugin for Claude Code runs them.');
   console.log(`- Test check on "done": ${cfg.testCommand ? printable(cfg.testCommand) : 'none found (set one with: codehere init --test "npm test")'}`);
   console.log('');
   if (cfg.testCommand && !isApproved(root, cfg.testCommand)) {
@@ -373,6 +376,11 @@ export async function init(flags) {
   if (agents.includes(AGENTS.copilot)) {
     console.log("Copilot runs a repo's hooks only in a folder you trust. Answer yes when Copilot asks on its first start here.");
     console.log('');
+  }
+  if (none) {
+    console.log('Next: commit .codehere/ so your team gets it too. Each developer installs the Codehere plugin in Claude Code.');
+    console.log('Then just use Claude Code as usual. Codehere stays quiet unless it helps.');
+    return;
   }
   const onPath = hooksCodehere();
   if (onPath) console.log(`${onPath}\n`);

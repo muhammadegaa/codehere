@@ -26,7 +26,7 @@ const [command, ...rest] = pos;
 const USAGE = `codehere · a git-native team brain for vibe coders
 
 Setup
-  codehere init [--agent claude,codex,copilot] [--test "npm test"]
+  codehere init [--agent claude,codex,copilot | none] [--test "npm test"]
                                       set up .codehere/ and the agents' hooks (default: Claude Code)
   codehere approve                    let the finish check run the test command on this machine
   codehere uninstall                  remove Codehere's hooks, and .codehere/ if it holds no team content

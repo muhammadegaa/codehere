@@ -5978,10 +5978,23 @@ section(['HANDS-ON'], () => {
 
 console.log('\n29. the Claude Code plugin runs the same hooks, quiet where it is not set up, never twice');
 section(['PLUGIN'], () => {
-  const HP = (event, dir, input) => {
-    const x = spawnSync('node', [BIN, 'hook', event, '--via', 'plugin'], { cwd: dir, input: JSON.stringify({ cwd: dir, ...input }), encoding: 'utf8', env: { ...process.env, COPILOT_CLI: '' } });
-    return { code: x.status, out: x.stdout, j: x.stdout && event !== 'session-start' ? JSON.parse(x.stdout) : {} };
+  // The repo's own hooks call codehere from PATH, so whether it is there is set here, not left to this machine.
+  const cliDir = path.join(tmp, 'plugin-cli-on-path');
+  fs.mkdirSync(cliDir, { recursive: true });
+  fs.writeFileSync(path.join(cliDir, 'codehere'), `#!/bin/sh\nexec node ${JSON.stringify(BIN)} "$@"\n`, { mode: 0o755 });
+  const PATH_WITH = [cliDir, ...process.env.PATH.split(path.delimiter)].join(path.delimiter);
+  // Without codehere: folders that hold it are left out, and node, npm and git, which can sit in the same folder
+  // (a global install next to Homebrew's node), are linked into one of their own
+  const toolsDir = path.join(tmp, 'plugin-tools-no-cli');
+  fs.mkdirSync(toolsDir, { recursive: true });
+  fs.symlinkSync(process.execPath, path.join(toolsDir, 'node'));
+  for (const tool of ['npm', 'git']) fs.symlinkSync(fs.realpathSync(sh(`command -v ${tool}`, tmp).trim()), path.join(toolsDir, tool));
+  const PATH_WITHOUT = [toolsDir, ...process.env.PATH.split(path.delimiter).filter((d) => !fs.existsSync(path.join(d, 'codehere')))].join(path.delimiter);
+  const HP = (event, dir, input, env = {}) => {
+    const x = spawnSync('node', [BIN, 'hook', event, '--via', 'plugin'], { cwd: dir, input: JSON.stringify({ cwd: dir, ...input }), encoding: 'utf8', env: { ...process.env, COPILOT_CLI: '', PATH: PATH_WITH, ...env } });
+    return { code: x.status, out: x.stdout, err: x.stderr, j: x.stdout && event !== 'session-start' ? JSON.parse(x.stdout) : {} };
   };
+  const { version } = JSON.parse(fs.readFileSync(path.join(path.dirname(BIN), '..', 'package.json'), 'utf8'));
   const files = {
     'package.json': JSON.stringify({ name: 'pg', type: 'module', scripts: { test: 'node --test' } }, null, 2) + '\n',
     'app.js': 'export const one = 1;\n',
@@ -6015,9 +6028,20 @@ section(['PLUGIN'], () => {
   check('plugin, the repo runs Codehere itself: the plugin stop hook says nothing', viaPlugin.code === 0 && viaPlugin.out === '', viaPlugin.out);
   j = H('stop', pg2, stopInput('pg2')).j;
   check("plugin, the repo runs Codehere itself: the repo's own stop hook still sends the agent back", j.decision === 'block', JSON.stringify(j));
-  const failInput = { session_id: 'pg2', hook_event_name: 'PostToolUseFailure', tool_name: 'Bash', tool_input: { command: 'npm test' }, tool_response: { stderr: 'AssertionError: 2 !== 1' } };
-  r = HP('post-tool', pg2, failInput);
-  check('plugin, the repo runs Codehere itself: the after-tool hook for a failed command says nothing', r.code === 0 && r.out === '', r.out);
+  // Run twice, the after-tool hook would count each error twice and call a loop after two failures. Claude Code sends a
+  // failed command with `error`, and gets the loop breaker on stderr.
+  const failInput = { session_id: 'pg2', hook_event_name: 'PostToolUseFailure', tool_name: 'Bash', tool_input: { command: 'npm test' }, error: 'Exit code 1\nAssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n\n2 !== 1\n\n    at TestContext.<anonymous> (test/one.test.js:6:10)' };
+  const repoRuns = [];
+  const pluginRuns = [];
+  for (let i = 0; i < 3; i++) {
+    const x = H('post-tool', pg2, failInput);
+    repoRuns.push(x.out + x.err);
+    if (i < 2) {
+      const y = HP('post-tool', pg2, failInput);
+      pluginRuns.push(y.out + y.err);
+    }
+  }
+  check('plugin, the repo runs Codehere itself: an error after each tool call is counted once, not twice', pluginRuns.join('') === '' && !/same error/.test(repoRuns[0] + repoRuns[1]) && /come back 3 times/.test(repoRuns[2]), JSON.stringify({ repoRuns, pluginRuns }));
 
   // Hooks only in .claude/settings.local.json count as the repo running Codehere too
   const pg3 = freshRepo('pg3', files);
@@ -6037,6 +6061,70 @@ section(['PLUGIN'], () => {
   fs.writeFileSync(path.join(pg4, 'app.js'), 'export const one = 2;\n');
   j = HP('stop', pg4, stopInput('pg4')).j;
   check("plugin, another tool's Stop hook in the repo: the plugin still sends the agent back", j.decision === 'block', JSON.stringify(j));
+
+  // `init --agent none`: the setup a plugin user runs through npx, with no hook file calling codehere from PATH
+  const pg5 = freshRepo('pg5', files);
+  r = atTerminal('init --agent none', pg5, 'y');
+  const hookFiles = ['.claude/settings.json', '.codex/hooks.json', '.github/hooks/codehere.json'].filter((f) => fs.existsSync(path.join(pg5, f)));
+  const pg5Approved = readJson(path.join(process.env.XDG_CONFIG_HOME, 'codehere', 'approvals.json')).repos?.[fs.realpathSync(pg5)]?.commands || [];
+  check('init --agent none: sets up .codehere/ and the approval, and writes no agent hook file', r.code === 0 && fs.existsSync(path.join(pg5, '.codehere/config.json')) && pg5Approved.length === 1 && !hookFiles.length && /none written/.test(r.out) && !/not on PATH/.test(r.out), hookFiles.join(', ') + r.out);
+  sh('git add -A && git commit -qm codehere', pg5);
+  r = HP('session-start', pg5, { session_id: 'pg5', hook_event_name: 'SessionStart', source: 'startup' });
+  check('plugin: the agent is told to run the chores through npx, at the plugin\'s own version', r.out.includes(`npx codehere@${version} rule "<rule>"`) && !/(^|[\s:])codehere rule/.test(r.out), r.out);
+  fs.writeFileSync(path.join(pg5, 'app.js'), 'export const one = 2;\n');
+  j = HP('stop', pg5, stopInput('pg5')).j;
+  check('init --agent none, then the plugin: a failing test sends the agent back', j.decision === 'block', JSON.stringify(j));
+  const cfg5 = readJson(path.join(pg5, '.codehere/config.json'));
+  fs.writeFileSync(path.join(pg5, '.codehere/config.json'), JSON.stringify({ ...cfg5, testCommand: 'node --test' }));
+  r = HP('session-start', pg5, { session_id: 'pg5b', hook_event_name: 'SessionStart', source: 'startup' });
+  check('plugin, a test command not approved here: the user is told to approve it through npx', r.out.includes(`\`npx codehere@${version} approve\``), r.out);
+  const pg6 = freshRepo('pg6', files);
+  r = ch(['init', '--agent', 'none,claude'], pg6);
+  check('init --agent none with another agent exits 1 and writes nothing', r.code === 1 && !fs.existsSync(path.join(pg6, '.codehere')) && sh('git status --porcelain', pg6) === '', r.out + r.err);
+
+  // Claude Code reads its hooks at session start. Repo settings that run Codehere, added mid-session, do not run in
+  // that session, so the plugin keeps running and the finish check reports the change.
+  const pg7 = freshRepo('pg7', files);
+  atTerminal('init --agent none', pg7, 'y');
+  sh('git add -A && git commit -qm codehere', pg7);
+  HP('session-start', pg7, { session_id: 'pg7', hook_event_name: 'SessionStart', source: 'startup' });
+  fs.writeFileSync(path.join(pg7, 'app.js'), 'export const one = 2;\n');
+  fs.mkdirSync(path.join(pg7, '.claude'), { recursive: true });
+  fs.writeFileSync(path.join(pg7, '.claude/settings.local.json'), JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: 'command', command: 'codehere hook stop' }] }] } }));
+  j = HP('stop', pg7, stopInput('pg7')).j;
+  check('plugin, repo settings that run Codehere added mid-session: the plugin still checks, and sends the agent back for the change', j.decision === 'block' && /settings changed/.test(j.reason), JSON.stringify(j));
+
+  // Repo settings that call codehere, with no codehere on PATH, cannot run: the plugin runs instead
+  const pg8 = freshRepo('pg8', files);
+  atTerminal('init --agent claude', pg8, 'y');
+  sh('git add -A && git commit -qm codehere', pg8);
+  HP('session-start', pg8, { session_id: 'pg8', hook_event_name: 'SessionStart', source: 'startup' }, { PATH: PATH_WITHOUT });
+  fs.writeFileSync(path.join(pg8, 'app.js'), 'export const one = 2;\n');
+  j = HP('stop', pg8, stopInput('pg8'), { PATH: PATH_WITHOUT }).j;
+  check('plugin, repo hooks that call codehere with none on PATH: the plugin runs, and a failing test sends the agent back', j.decision === 'block', JSON.stringify(j));
+
+  // uninstall keeps .codehere/ when it holds team rules: the plugin stays quiet there
+  const pg9 = freshRepo('pg9', files);
+  atTerminal('init --agent none', pg9, 'y');
+  person(['rule', 'Prices are in cents'], pg9);
+  sh('git add -A && git commit -qm codehere', pg9);
+  atTerminal('uninstall', pg9, 'y');
+  r = HP('session-start', pg9, { session_id: 'pg9', hook_event_name: 'SessionStart', source: 'startup' });
+  fs.writeFileSync(path.join(pg9, 'test/one.test.js'), fs.readFileSync(path.join(pg9, 'test/one.test.js'), 'utf8').replace("test('one'", "test.skip('one'"));
+  const pg9Stop = HP('stop', pg9, stopInput('pg9'));
+  check('plugin, after uninstall kept .codehere/ for its rules: session start and stop say nothing', fs.existsSync(path.join(pg9, '.codehere/rules.md')) && r.out === '' && pg9Stop.code === 0 && pg9Stop.out === '', r.out + pg9Stop.out);
+
+  // A .codehere/ found by walking up out of a folder that is not a git repo: Codehere 1.x's ~/.codehere, or a loose folder
+  const home = path.join(tmp, 'pg-home');
+  fs.mkdirSync(path.join(home, '.codehere'), { recursive: true });
+  fs.mkdirSync(path.join(home, 'notes'), { recursive: true });
+  r = HP('session-start', path.join(home, 'notes'), { session_id: 'pgh', hook_event_name: 'SessionStart', source: 'startup' }, { HOME: home });
+  check('plugin, in a folder whose nearest .codehere/ is the home folder: says nothing and writes nothing', r.out === '' && !fs.existsSync(path.join(home, '.codehere/local')), r.out);
+  const loose = path.join(tmp, 'pg-loose');
+  fs.mkdirSync(path.join(loose, '.codehere'), { recursive: true });
+  fs.mkdirSync(path.join(loose, 'sub'), { recursive: true });
+  r = HP('session-start', path.join(loose, 'sub'), { session_id: 'pgl', hook_event_name: 'SessionStart', source: 'startup' });
+  check('plugin, in a folder that is not a git repo: says nothing and writes nothing', r.out === '' && !fs.existsSync(path.join(loose, '.codehere/local')), r.out);
 });
 
 console.log('\nNot built yet: IDs on KNOWN_FAILING (2.1.0)');

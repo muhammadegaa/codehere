@@ -69,9 +69,12 @@ function copilotFileRuns(root, event) {
 
 const CLAUDE_EVENT = { 'session-start': 'SessionStart', prompt: 'UserPromptSubmit', 'post-tool': 'PostToolUse', stop: 'Stop' };
 
-// Whether the repo's own Claude Code settings run Codehere for this event (someone ran `codehere init`).
+const CLAUDE_SETTINGS = ['.claude/settings.json', '.claude/settings.local.json'];
+
+// Whether the repo's own Claude Code settings run Codehere for this event (someone ran `codehere init`), and
+// can: they call codehere from PATH. Without it they fail, and the plugin is all that runs.
 function repoSettingsRun(root, name) {
-  return ['.claude/settings.json', '.claude/settings.local.json'].some((f) => {
+  const registered = CLAUDE_SETTINGS.some((f) => {
     try {
       const groups = JSON.parse(readPlain(path.join(root, f))).hooks?.[name];
       return Array.isArray(groups) && groups.some((g) => (g?.hooks || []).some((h) => typeof h?.command === 'string' && h.command.startsWith('codehere hook ')));
@@ -79,15 +82,45 @@ function repoSettingsRun(root, name) {
       return false;
     }
   });
+  const exe = process.platform === 'win32' ? 'codehere.cmd' : 'codehere';
+  return registered && (process.env.PATH || '').split(path.delimiter).some((d) => d && fs.existsSync(path.join(d, exe)));
 }
+
+function samePlace(a, b) {
+  try {
+    return fs.realpathSync(a) === fs.realpathSync(b);
+  } catch {
+    return path.resolve(a) === path.resolve(b);
+  }
+}
+
+// The Claude Code plugin runs these hooks in every folder. It stays quiet where this repo does not use Codehere:
+// no .codehere/, one in the home folder or outside a git repo (Codehere 1.x kept ~/.codehere), or uninstall ran
+// here. It also stays quiet where the repo's own settings run Codehere for this event, so nothing runs twice.
+// Claude Code reads its hooks once, at session start: settings changed since then (an agent that ran
+// `codehere init`, a pull) do not run in this session, so they do not count, and the finish check still runs and
+// reports the change.
+function pluginQuiet(root, input, event) {
+  if (!root || removedAt(root) || samePlace(root, os.homedir()) || !isGitRepo(root)) return true;
+  if (!repoSettingsRun(root, input.hook_event_name || CLAUDE_EVENT[event])) return false;
+  const atStart = readState(root).sessions[input.session_id || 'default']?.settings;
+  if (!atStart) return true;
+  const now = settingsSnapshot(root);
+  return CLAUDE_SETTINGS.every((f) => !(f in atStart) || now[f] === atStart[f]);
+}
+
+// How the person and the agent run Codehere. The plugin's copy is not on PATH, so with the plugin they run
+// the same version through npx.
+let CLI = 'codehere';
 
 export async function runHook(event, agent, via) {
   let input = readStdin();
   const start = input.cwd || process.env.CLAUDE_PROJECT_DIR || process.cwd();
   const root = findRoot(start);
-  // The Claude Code plugin runs these hooks in every repo. It stays quiet where Codehere is not
-  // set up, and where the repo's own settings already run Codehere for this event, so nothing runs twice.
-  if (via === 'plugin' && (!root || repoSettingsRun(root, input.hook_event_name || CLAUDE_EVENT[event]))) quiet();
+  if (via === 'plugin') {
+    if (pluginQuiet(root, input, event)) quiet();
+    CLI = `npx codehere@${JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version}`;
+  }
   // Copilot also runs the hooks in .claude/settings.json, adding a `timestamp` Claude Code does
   // not send. When Copilot's own file runs Codehere for this event, these stay quiet so nothing
   // runs twice. Otherwise they are all Copilot has, and answer in its format.
@@ -116,14 +149,14 @@ export async function runHook(event, agent, via) {
 // ---------- SessionStart: load only human-confirmed context ----------
 
 // How the agent learns the chores (spec 3.2). It comes after the team rules at every session start.
-const CHORES_NOTE = [
+const choresNote = () => [
   'Codehere is set up in this repo. When the user asks for one of these, or Codehere asks you to offer one, run the command:',
-  '- add a team rule: codehere rule "<rule>"',
-  '- save a fix for the team: codehere lesson "<problem>" --cause "<cause>" --fix "<fix>"',
-  '- ask the team for help: codehere help "<question>"',
-  "- see teammates' help cards: codehere inbox, then codehere show <card-id>",
-  '- answer a card: codehere reply <card-id> "<answer>" (add --solved to also save it as a lesson)',
-  '- restart in a fresh session: codehere brief',
+  `- add a team rule: ${CLI} rule "<rule>"`,
+  `- save a fix for the team: ${CLI} lesson "<problem>" --cause "<cause>" --fix "<fix>"`,
+  `- ask the team for help: ${CLI} help "<question>"`,
+  `- see teammates' help cards: ${CLI} inbox, then ${CLI} show <card-id>`,
+  `- answer a card: ${CLI} reply <card-id> "<answer>" (add --solved to also save it as a lesson)`,
+  `- restart in a fresh session: ${CLI} brief`,
   'rule, lesson, help and reply only print a draft. Show the user the draft exactly as printed and ask only about it. Codehere saves it if their next message is a plain yes, such as "yes" or "save it"; any other reply discards it. You never save it yourself.',
   'Never edit files in .codehere/ yourself, and do not commit or push them; the user does that.',
 ].join('\n');
@@ -170,7 +203,7 @@ function sessionStart(root, input, agent) {
     out.push("Team rules from your team's rules file (follow them):");
     rules.slice(0, 20).forEach((r) => out.push(`- ${r}`));
   }
-  out.push(...(out.length ? [''] : []), CHORES_NOTE);
+  out.push(...(out.length ? [''] : []), choresNote());
 
   // A brief is for a fresh session. A resume or a compaction fires session start too, and would
   // use up a brief the agent wrote earlier in this same session.
@@ -205,7 +238,7 @@ function sessionStart(root, input, agent) {
   if (cfg.verifyOnStop && cfg.testCommand && !isApproved(root, cfg.testCommand)) {
     out.push(
       '',
-      `Note for the user: Codehere's test check is off in this repo, because the test command \`${printable(cfg.testCommand)}\` is not approved on this machine. Mention this once, briefly: they can turn it on by running \`codehere approve\` in their own terminal. Do not run it for them.`
+      `Note for the user: Codehere's test check is off in this repo, because the test command \`${printable(cfg.testCommand)}\` is not approved on this machine. Mention this once, briefly: they can turn it on by running \`${CLI} approve\` in their own terminal. Do not run it for them.`
     );
   }
 
@@ -1475,7 +1508,7 @@ function stop(root, input) {
   if (cfg.verifyOnStop && cfg.testCommand && !approved) {
     const last = readApprovals(root).at(-1);
     lines.push(
-      `codehere ⊘ ${noTick(cfg.testCommand)} · not run · not approved on this machine${last ? ` · last approved: ${noTick(last.command)}` : ''} › run codehere approve in your terminal`
+      `codehere ⊘ ${noTick(cfg.testCommand)} · not run · not approved on this machine${last ? ` · last approved: ${noTick(last.command)}` : ''} › run ${CLI} approve in your terminal`
     );
   }
   if (unread && !(cfg.verifyOnStop && approved)) lines.push("codehere ✕ this session's diff could not be read · weakened tests not checked");
@@ -1562,7 +1595,7 @@ function stop(root, input) {
           // compares this line, so the error's own text must not be in it
           'Before you finish: you hit and solved a repeated error.',
           `The error: ${printable(noTick(sig))}`,
-          'Offer it to your team as a lesson: run `codehere lesson "<short title>" --cause "<one line>" --fix "<one line>"` and show the user the draft in one short message.',
+          `Offer it to your team as a lesson: run \`${CLI} lesson "<short title>" --cause "<one line>" --fix "<one line>"\` and show the user the draft in one short message.`,
           `Codehere adds ${proven ? 'this test run as proof' : 'the error and the changed files'}; it saves the lesson only if the user says yes.`,
         ].join('\n'),
         message(),

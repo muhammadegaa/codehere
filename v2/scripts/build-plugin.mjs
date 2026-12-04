@@ -10,15 +10,22 @@ const plugin = path.resolve(v2, '..', 'claude-plugin');
 const check = process.argv.includes('--check');
 const { version } = JSON.parse(fs.readFileSync(path.join(v2, 'package.json'), 'utf8'));
 
+// The CLI goes under cli/, not bin/: Claude Code puts a plugin's bin/ on Claude's PATH, and claude.ai
+// refuses a plugin with files there.
 const want = new Map();
 for (const dir of ['bin', 'src']) {
-  for (const f of fs.readdirSync(path.join(v2, dir))) want.set(`${dir}/${f}`, fs.readFileSync(path.join(v2, dir, f), 'utf8'));
+  for (const f of fs.readdirSync(path.join(v2, dir))) want.set(`cli/${dir}/${f}`, fs.readFileSync(path.join(v2, dir, f), 'utf8'));
 }
 want.set('LICENSE', fs.readFileSync(path.join(v2, 'LICENSE'), 'utf8'));
-// Node 20 reads these .js files as ES modules only with "type": "module". No dependencies, no lockfile.
-want.set('package.json', JSON.stringify({ name: 'codehere-claude-plugin', version, private: true, type: 'module' }, null, 2) + '\n');
+// Node 20 reads these .js files as ES modules only with "type": "module", and `codehere --version`
+// reads the version here. No dependencies, no lockfile.
+want.set('cli/package.json', JSON.stringify({ name: 'codehere-claude-plugin', version, private: true, type: 'module' }, null, 2) + '\n');
 const manifest = JSON.parse(fs.readFileSync(path.join(plugin, '.claude-plugin/plugin.json'), 'utf8'));
 want.set('.claude-plugin/plugin.json', JSON.stringify({ ...manifest, version }, null, 2) + '\n');
+// The README's setup commands run this version through npx, the version the hooks name too, so setup and the
+// hooks never differ. npm must have this version before the listing points people at it.
+const readme = fs.readFileSync(path.join(plugin, 'README.md'), 'utf8');
+want.set('README.md', readme.replace(/npx codehere(@[\w.^~-]+)?(?=\s)/g, `npx codehere@${version}`));
 
 const stale = [];
 for (const [rel, text] of want) {
@@ -30,7 +37,7 @@ for (const [rel, text] of want) {
     fs.writeFileSync(file, text);
   }
 }
-for (const dir of ['bin', 'src']) {
+for (const dir of ['cli/bin', 'cli/src']) {
   const at = path.join(plugin, dir);
   for (const f of fs.existsSync(at) ? fs.readdirSync(at) : []) {
     if (want.has(`${dir}/${f}`)) continue;

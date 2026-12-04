@@ -28,7 +28,7 @@ git add .codehere .claude/settings.json .codex/hooks.json .github/hooks/codehere
 git commit -m "Add Codehere" && git push
 ```
 
-Name only the agents your team uses, such as `--agent claude` or `--agent codex,copilot`; with no `--agent`, `init` sets up Claude Code. The hooks go in `.claude/settings.json`, `.codex/hooks.json` and `.github/hooks/codehere.json`.
+Name only the agents your team uses, such as `--agent claude` or `--agent codex,copilot`; with no `--agent`, `init` sets up Claude Code. The hooks go in `.claude/settings.json`, `.codex/hooks.json` and `.github/hooks/codehere.json`. With the Codehere plugin for Claude Code, run `npx codehere init --agent none`: it sets up `.codehere/` and writes no hook file, because the plugin runs the hooks.
 
 Each teammate installs the CLI once (`npm install -g codehere`) and runs `codehere approve` once in the repo. Until they do, their agent tells them at session start that the test check is off. The hooks and the brain arrive through git.
 
@@ -105,7 +105,7 @@ The rows for rules, lessons and the finish check are checked on the real agent b
 ## Commands
 
 ```
-codehere init [--agent claude,codex,copilot] [--test "npm test"]
+codehere init [--agent claude,codex,copilot | none] [--test "npm test"]
                                         set up (safe to run again)
 codehere approve                        let the finish check run the test command on this machine
 codehere uninstall                      remove Codehere from this repo (asks first)
