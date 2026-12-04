@@ -39,13 +39,13 @@ npx codehere@2.1.0-rc.6 init --agent none
 
 This finds your test command, writes `.codehere/`, adds `.codehere/local/` to `.gitignore`, and asks you to approve the command. `--agent none` writes no hook file, because the plugin runs the hooks. Commit `.codehere/` and `.gitignore`. Each teammate who installs the plugin runs `npx codehere@2.1.0-rc.6 approve` once in the repo.
 
-If the repo was set up with `codehere init`, its `.claude/settings.json` already runs Codehere, and `codehere` is on your `PATH` (`npm install -g codehere`), the plugin stays quiet for those events, so nothing runs twice. Without `codehere` on your `PATH` those repo hooks cannot run, and the plugin runs instead.
+If the repo was set up with plain `codehere init`, its `.claude/settings.json` runs Codehere too. When a session starts, the plugin checks which events those repo hooks run, and stays quiet for them for the rest of the session, so nothing runs twice. They count only if `codehere` 2 or later is on your `PATH` (`npm install -g codehere`); without it they cannot run, and the plugin runs instead.
 
 ## What it runs, reads and sends
 
 - **Runs** your test command, only after you approve that exact command at your own terminal. Approvals are kept in `~/.config/codehere/approvals.json`, outside the repo, so nothing that arrives through git can approve a command. If a pull or the agent changes the command, the finish check skips it and tells you. It also runs `git` to read what changed. Claude runs `npx codehere` for the team commands (rule, lesson, help, reply, brief), at the plugin's own version.
 - **Reads** the hook input Claude Code passes: the session id, each prompt you type (to spot "still broken", a plain yes to a draft, or a vague request), and the command and output of Bash calls. Also your repo's files, `.codehere/`, and the end of the session's transcript (up to 1 MB), to tell when a session is long.
-- **Writes** session state to `.codehere/local/`, which is git-ignored. After a plain yes to a draft, it writes the rule, lesson or help card into `.codehere/`, for you to commit.
+- **Writes** session state to `.codehere/local/`, which is git-ignored. It also adds the start version of changed test files to git's object store (`.git/objects`), so the finish check can compare them later. After a plain yes to a draft, it writes the rule, lesson or help card into `.codehere/`, for you to commit.
 - **Sends** nothing about you or your code. The hooks make no network calls. There is no account, no server and no telemetry. The `npx` commands download `codehere` from npm, like any npx command. The CLI has one optional network call, which the hooks never make: `--gemma` summaries for briefs and help cards, sent only to Ollama on this machine.
 
 ## Limitations
@@ -57,7 +57,7 @@ If the repo was set up with `codehere init`, its `.claude/settings.json` already
 
 ## Uninstall
 
-`/plugin uninstall codehere@codehere` removes the plugin. `npx codehere@2.1.0-rc.6 uninstall` removes Codehere from a repo, and the plugin then stays quiet there, even when `.codehere/` is kept because it holds your team's rules or lessons.
+`/plugin uninstall codehere@codehere` removes the plugin. `npx codehere@2.1.0-rc.6 uninstall` removes Codehere from a repo. When `.codehere/` holds your team's rules or lessons, it keeps them and removes `.codehere/config.json`; once you commit that, the plugin stays quiet in the repo for every teammate.
 
 ## Reporting issues
 

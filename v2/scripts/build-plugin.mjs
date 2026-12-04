@@ -37,12 +37,12 @@ for (const [rel, text] of want) {
     fs.writeFileSync(file, text);
   }
 }
-for (const dir of ['cli/bin', 'cli/src']) {
+for (const dir of ['cli', 'cli/bin', 'cli/src']) {
   const at = path.join(plugin, dir);
   for (const f of fs.existsSync(at) ? fs.readdirSync(at) : []) {
-    if (want.has(`${dir}/${f}`)) continue;
+    if (want.has(`${dir}/${f}`) || (dir === 'cli' && ['bin', 'src'].includes(f))) continue;
     stale.push(`${dir}/${f} (not in v2)`);
-    if (!check) fs.rmSync(path.join(at, f));
+    if (!check) fs.rmSync(path.join(at, f), { recursive: true, force: true });
   }
 }
 

@@ -280,6 +280,8 @@ export async function approve() {
     process.exit(1);
   }
   await askApproval(root, command);
+  // .codehere/ came back after an uninstall on this machine: approving turns Codehere back on here
+  if (isApproved(root, command)) markRemoved(root, false);
 }
 
 // ---------- init ----------
@@ -361,11 +363,13 @@ export async function init(flags) {
   console.log(`- Team brain: ${path.relative(root, p.base)}/`);
   for (const a of agents) console.log(`- ${a.name} hooks: ${a.file}`);
   if (none) console.log('- Agent hooks: none written. The Codehere plugin for Claude Code runs them.');
-  console.log(`- Test check on "done": ${cfg.testCommand ? printable(cfg.testCommand) : 'none found (set one with: codehere init --test "npm test")'}`);
+  // the plugin's users run Codehere through npx, at the plugin's version; it is not on their PATH
+  const cli = none ? `npx codehere@${JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version}` : 'codehere';
+  console.log(`- Test check on "done": ${cfg.testCommand ? printable(cfg.testCommand) : `none found (set one with: ${cli} init${none ? ' --agent none' : ''} --test "npm test")`}`);
   console.log('');
   if (cfg.testCommand && !isApproved(root, cfg.testCommand)) {
     if (atTerminal()) await askApproval(root, cfg.testCommand);
-    else console.log('The test command runs only after you approve it on this machine: codehere approve');
+    else console.log(`The test command runs only after you approve it on this machine: ${cli} approve`);
     console.log('');
   }
   if (agents.includes(AGENTS.codex)) {
@@ -488,7 +492,10 @@ export async function uninstall() {
     removeGitignoreLine(root); // kept otherwise: a session still open would write local/ again
     console.log('- Removed .codehere/');
   } else {
-    console.log(`- Kept .codehere/: it holds ${held.join(', ')}. Delete it yourself if the team no longer needs it.`);
+    // Without its config.json, .codehere/ is team content only: the Codehere plugin stays off in this repo for every
+    // teammate once this is committed (a plugin-only repo has no hook file whose removal would tell them)
+    if (ownPath(root, p.config)) fs.rmSync(p.config, { force: true });
+    console.log(`- Kept .codehere/: it holds ${held.join(', ')}. Removed .codehere/config.json, so Codehere is off here. Delete .codehere/ yourself if the team no longer needs it.`);
   }
   console.log('Codehere is removed from this repo on this machine. Commit the changes so your team gets them too.');
 }

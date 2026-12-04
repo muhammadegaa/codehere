@@ -355,12 +355,12 @@ export function markRemoved(root, removed = true) {
   fs.writeFileSync(file, JSON.stringify(all, null, 2) + '\n');
 }
 
-// When uninstall ran for dir or a folder above it, else null.
-export function removedAt(dir) {
+// When uninstall ran for dir or, with climb, a folder above it, else null.
+export function removedAt(dir, climb = true) {
   for (let d = path.resolve(dir); ; d = path.dirname(d)) {
     const at = readAllApprovals(d).removed?.[repoKey(d)];
     if (typeof at === 'string') return at;
-    if (path.dirname(d) === d) return null;
+    if (!climb || path.dirname(d) === d) return null;
   }
 }
 

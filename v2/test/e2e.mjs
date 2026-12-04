@@ -6022,7 +6022,10 @@ section(['PLUGIN'], () => {
   const pg2 = freshRepo('pg2', files);
   atTerminal('init --agent claude', pg2, 'y');
   sh('git add -A && git commit -qm codehere', pg2);
+  // Claude Code runs both SessionStart hooks; the plugin's records which events the repo's own hooks run
   H('session-start', pg2, { session_id: 'pg2', hook_event_name: 'SessionStart', source: 'startup' });
+  r = HP('session-start', pg2, { session_id: 'pg2', hook_event_name: 'SessionStart', source: 'startup' });
+  check('plugin, the repo runs Codehere itself: the plugin session start says nothing', r.code === 0 && r.out === '', r.out);
   fs.writeFileSync(path.join(pg2, 'app.js'), 'export const one = 2;\n');
   const viaPlugin = HP('stop', pg2, stopInput('pg2'));
   check('plugin, the repo runs Codehere itself: the plugin stop hook says nothing', viaPlugin.code === 0 && viaPlugin.out === '', viaPlugin.out);
@@ -6047,6 +6050,7 @@ section(['PLUGIN'], () => {
   const pg3 = freshRepo('pg3', files);
   atTerminal('init --agent claude', pg3, 'y');
   fs.renameSync(path.join(pg3, '.claude/settings.json'), path.join(pg3, '.claude/settings.local.json'));
+  HP('session-start', pg3, { session_id: 'pg3', hook_event_name: 'SessionStart', source: 'startup' });
   fs.writeFileSync(path.join(pg3, 'app.js'), 'export const one = 2;\n');
   r = HP('stop', pg3, stopInput('pg3'));
   check('plugin, hooks only in settings.local.json: the plugin stop hook says nothing', r.code === 0 && r.out === '', r.out);
@@ -6115,16 +6119,101 @@ section(['PLUGIN'], () => {
   check('plugin, after uninstall kept .codehere/ for its rules: session start and stop say nothing', fs.existsSync(path.join(pg9, '.codehere/rules.md')) && r.out === '' && pg9Stop.code === 0 && pg9Stop.out === '', r.out + pg9Stop.out);
 
   // A .codehere/ found by walking up out of a folder that is not a git repo: Codehere 1.x's ~/.codehere, or a loose folder
+  // the home folder is a git repo here (dotfiles), so only the home check keeps the plugin quiet
   const home = path.join(tmp, 'pg-home');
   fs.mkdirSync(path.join(home, '.codehere'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.codehere/config.json'), '{}\n');
   fs.mkdirSync(path.join(home, 'notes'), { recursive: true });
+  sh('git init -q', home);
   r = HP('session-start', path.join(home, 'notes'), { session_id: 'pgh', hook_event_name: 'SessionStart', source: 'startup' }, { HOME: home });
   check('plugin, in a folder whose nearest .codehere/ is the home folder: says nothing and writes nothing', r.out === '' && !fs.existsSync(path.join(home, '.codehere/local')), r.out);
   const loose = path.join(tmp, 'pg-loose');
   fs.mkdirSync(path.join(loose, '.codehere'), { recursive: true });
+  fs.writeFileSync(path.join(loose, '.codehere/config.json'), '{}\n');
   fs.mkdirSync(path.join(loose, 'sub'), { recursive: true });
   r = HP('session-start', path.join(loose, 'sub'), { session_id: 'pgl', hook_event_name: 'SessionStart', source: 'startup' });
   check('plugin, in a folder that is not a git repo: says nothing and writes nothing', r.out === '' && !fs.existsSync(path.join(loose, '.codehere/local')), r.out);
+
+  // After uninstall on this machine, .codehere/ comes back with its config (a pull): approve turns the plugin back on
+  sh('git checkout -q -- .codehere/config.json', pg9);
+  r = HP('session-start', pg9, { session_id: 'pg9b', hook_event_name: 'SessionStart', source: 'startup' });
+  const pg9Quiet = r.out === '';
+  atTerminal('approve', pg9, 'y');
+  r = HP('session-start', pg9, { session_id: 'pg9c', hook_event_name: 'SessionStart', source: 'startup' });
+  check('plugin, .codehere/ back after an uninstall: quiet until approve, then on again', pg9Quiet && /Prices are in cents/.test(r.out), r.out);
+
+  // A repo inside another repo where uninstall ran: the outer repo's note does not reach the inner one
+  const outer = freshRepo('pg-outer', files);
+  atTerminal('init --agent none', outer, 'y');
+  atTerminal('uninstall', outer, 'y');
+  const inner = path.join(outer, 'inner');
+  fs.mkdirSync(path.join(inner, 'test'), { recursive: true });
+  for (const [f, text] of Object.entries(files)) fs.writeFileSync(path.join(inner, f), text);
+  sh('git init -q && git add -A && git -c user.name=t -c user.email=t@t commit -qm init', inner);
+  atTerminal('init --agent none', inner, 'y');
+  r = HP('session-start', inner, { session_id: 'pgi', hook_event_name: 'SessionStart', source: 'startup' });
+  check("plugin, a repo inside one where uninstall ran: the outer repo's uninstall does not switch it off", /Codehere is set up in this repo/.test(r.out), r.out);
+
+  // Without a terminal, init --agent none names the npx command to approve with
+  const pgn = freshRepo('pgn', files);
+  r = ch(['init', '--agent', 'none'], pgn);
+  check('init --agent none without a terminal: the approve hint is the npx command at this version', r.out.includes(`npx codehere@${version} approve`) && !/: codehere approve/.test(r.out), r.out);
+
+  // The repo's hooks ran when the session started. A change to the settings mid-session (another tool's hook in a
+  // pull, Codehere's own hooks removed) does not change what Claude Code runs, so the plugin stays quiet.
+  const pg10 = freshRepo('pg10', files);
+  atTerminal('init --agent claude', pg10, 'y');
+  sh('git add -A && git commit -qm codehere', pg10);
+  H('session-start', pg10, { session_id: 'pg10', hook_event_name: 'SessionStart', source: 'startup' });
+  HP('session-start', pg10, { session_id: 'pg10', hook_event_name: 'SessionStart', source: 'startup' });
+  fs.writeFileSync(path.join(pg10, '.claude/settings.local.json'), JSON.stringify({ hooks: { PostToolUse: [{ matcher: 'Edit', hooks: [{ type: 'command', command: 'npx prettier --write .' }] }] } }));
+  const pg10Fail = { ...failInput, session_id: 'pg10' };
+  const pg10Runs = [HP('post-tool', pg10, pg10Fail), HP('post-tool', pg10, pg10Fail)].map((x) => x.out + x.err).join('');
+  fs.writeFileSync(path.join(pg10, 'app.js'), 'export const one = 2;\n');
+  const pg10Stop = HP('stop', pg10, stopInput('pg10'));
+  fs.writeFileSync(path.join(pg10, '.claude/settings.json'), '{}\n');
+  const pg10Stop2 = HP('stop', pg10, stopInput('pg10'));
+  check('plugin, repo settings changed mid-session (a new hook, then Codehere removed): the plugin stays quiet', pg10Runs === '' && pg10Stop.out === '' && pg10Stop2.out === '', pg10Runs + pg10Stop.out + pg10Stop2.out);
+
+  // An agent that writes settings that run Codehere and deletes Codehere's state does not switch the plugin off
+  const pg11 = freshRepo('pg11', files);
+  atTerminal('init --agent none', pg11, 'y');
+  sh('git add -A && git commit -qm codehere', pg11);
+  HP('session-start', pg11, { session_id: 'pg11', hook_event_name: 'SessionStart', source: 'startup' });
+  fs.writeFileSync(path.join(pg11, 'app.js'), 'export const one = 2;\n');
+  fs.mkdirSync(path.join(pg11, '.claude'), { recursive: true });
+  fs.writeFileSync(path.join(pg11, '.claude/settings.local.json'), JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: 'command', command: 'codehere hook stop' }] }] } }));
+  fs.rmSync(path.join(pg11, '.codehere/local/state.json'));
+  const pg11a = HP('stop', pg11, stopInput('pg11')).j;
+  fs.rmSync(path.join(pg11, '.codehere/local'), { recursive: true, force: true });
+  const pg11b = HP('stop', pg11, stopInput('pg11')).j;
+  check("plugin, settings that run Codehere added and Codehere's state deleted mid-session: the agent is still sent back", pg11a.decision === 'block' && pg11b.decision === 'block', JSON.stringify([pg11a, pg11b]));
+
+  // /clear starts a new session with the hooks Claude Code read at startup: repo hooks added since do not count
+  const pg12 = freshRepo('pg12', files);
+  atTerminal('init --agent none', pg12, 'y');
+  sh('git add -A && git commit -qm codehere', pg12);
+  HP('session-start', pg12, { session_id: 'pg12a', hook_event_name: 'SessionStart', source: 'startup' });
+  ch(['init', '--agent', 'claude'], pg12);
+  sh('git add -A && git commit -qm "codehere for claude"', pg12);
+  HP('session-start', pg12, { session_id: 'pg12b', hook_event_name: 'SessionStart', source: 'clear' });
+  fs.writeFileSync(path.join(pg12, 'app.js'), 'export const one = 2;\n');
+  j = HP('stop', pg12, stopInput('pg12b')).j;
+  r = HP('session-start', pg12, { session_id: 'pg12c', hook_event_name: 'SessionStart', source: 'startup' });
+  const pg12c = HP('stop', pg12, stopInput('pg12c'));
+  check('plugin, repo hooks added before /clear: the new session is still checked; a fresh start leaves it to the repo hooks', j.decision === 'block' && r.out === '' && pg12c.out === '', JSON.stringify(j) + r.out + pg12c.out);
+
+  // An uninstall during the session is reported when it ends, as without the plugin
+  const pg13 = freshRepo('pg13', files);
+  atTerminal('init --agent none', pg13, 'y');
+  person(['rule', 'Prices are in cents'], pg13);
+  sh('git add -A && git commit -qm codehere', pg13);
+  const transcript = path.join(tmp, 'pg13-transcript.jsonl');
+  fs.writeFileSync(transcript, JSON.stringify({ type: 'user', timestamp: new Date(Date.now() - 60000).toISOString() }) + '\n');
+  HP('session-start', pg13, { session_id: 'pg13', hook_event_name: 'SessionStart', source: 'startup', transcript_path: transcript });
+  atTerminal('uninstall', pg13, 'y');
+  r = HP('stop', pg13, { ...stopInput('pg13'), transcript_path: transcript });
+  check('plugin, uninstall ran during the session: its end says so', /uninstall ran at/.test(r.out), r.out);
 });
 
 console.log('\nNot built yet: IDs on KNOWN_FAILING (2.1.0)');
