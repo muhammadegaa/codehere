@@ -67,27 +67,26 @@ function copilotFileRuns(root, event) {
   }
 }
 
-const CLAUDE_EVENT = { 'session-start': 'SessionStart', prompt: 'UserPromptSubmit', 'post-tool': 'PostToolUse', stop: 'Stop' };
-
 const CLAUDE_SETTINGS = ['.claude/settings.json', '.claude/settings.local.json'];
-const CLAUDE_EVENTS = ['SessionStart', 'UserPromptSubmit', 'PostToolUse', 'PostToolUseFailure', 'Stop'];
 
-// The events the Claude Code settings in dir (the folder Claude Code was started in) run Codehere for, because
-// someone ran `codehere init`. They count only when they can run: the codehere on PATH is Codehere 2 or later.
-function repoHookEvents(dir) {
-  const events = CLAUDE_EVENTS.filter((name) =>
-    CLAUDE_SETTINGS.some((f) => {
-      try {
-        const groups = JSON.parse(readPlain(path.join(dir, f))).hooks?.[name];
-        return Array.isArray(groups) && groups.some((g) => (g?.hooks || []).some((h) => typeof h?.command === 'string' && h.command.startsWith('codehere hook ')));
-      } catch {
-        return false;
-      }
-    })
-  );
-  if (!events.length) return [];
-  const v = spawnSync('codehere', ['--version'], { encoding: 'utf8', timeout: 10000, shell: process.platform === 'win32' });
-  return /^codehere ([2-9]|\d\d+)\./.test((v.stdout || '').trim()) ? events : [];
+// The version of the codehere that a repo's own Claude Code hooks (from `codehere init`) run, when it is older than
+// 2.1.0, the first version that claims events (claimedElsewhere): it does not know about the plugin, so both run.
+// dir is the folder Claude Code was started in. Null when the hooks are not there, or run 2.1.0 or later, or nothing.
+function oldRepoHooks(dir) {
+  const named = CLAUDE_SETTINGS.some((f) => {
+    try {
+      const hooks = JSON.parse(readPlain(path.join(dir, f))).hooks || {};
+      return Object.values(hooks).some((groups) => Array.isArray(groups) && groups.some((g) => (g?.hooks || []).some((h) => typeof h?.command === 'string' && h.command.startsWith('codehere hook '))));
+    } catch {
+      return false;
+    }
+  });
+  if (!named) return null;
+  // On Windows it goes through cmd.exe, which looks in the current folder first: not the repo
+  const opts = { encoding: 'utf8', timeout: 10000, cwd: os.tmpdir() };
+  const v = process.platform === 'win32' ? spawnSync('codehere --version', { ...opts, shell: true }) : spawnSync('codehere', ['--version'], opts);
+  const m = /^codehere (2\.(\d+)\.(\d+)(-\S+)?)$/.exec((v.stdout || '').trim());
+  return m && (m[2] === '0' || (m[2] === '1' && m[3] === '0' && m[4])) ? m[1] : null;
 }
 
 function samePlace(a, b) {
@@ -111,54 +110,57 @@ function sessionBegan(input) {
   }
 }
 
-// The plugin's own record of each session, written at session start: the events the repo's own hooks ran then.
-// Claude Code reads its hooks at session start and keeps them for the session, so a later change to the settings
-// (a pull, an agent that ran `codehere init`) changes nothing here. Only the plugin writes these files, so it never
-// races the repo's hooks over state.json. Records older than 30 days are deleted.
-const pluginRecordDir = (root) => path.join(paths(root).local, 'plugin');
-const pluginRecordFile = (root, sid) => path.join(pluginRecordDir(root), `${crypto.createHash('sha256').update(String(sid || 'default')).digest('hex').slice(0, 16)}.json`);
-function pluginRecords(root) {
-  const dir = pluginRecordDir(root);
-  const out = [];
-  for (const f of ownPath(root, dir) && fs.existsSync(dir) ? fs.readdirSync(dir) : []) {
-    const file = path.join(dir, f);
-    try {
-      const rec = JSON.parse(readOwn(root, file));
-      if (Date.now() - rec.at > 30 * 86400000) fs.rmSync(file, { force: true });
-      else out.push(rec);
-    } catch {}
+// Claude Code runs the plugin's hooks and a repo's own (from `codehere init`) side by side, with the same input. The
+// first to claim an event handles it, and the other stays quiet, so nothing runs twice. Two events differ in their input
+// (a tool call's id, a prompt's id) and in the transcript's size, which grows between them. A claim more than a minute
+// old no longer counts. Without a transcript or a place to write the claim, the hook runs.
+const claimDir = (root) => path.join(paths(root).local, 'claims');
+function claimedElsewhere(root, raw, transcript) {
+  let size;
+  try {
+    size = fs.statSync(transcript).size;
+  } catch {
+    return false;
   }
-  return out;
+  const dir = claimDir(root);
+  if (!ownPath(root, dir)) return false;
+  const file = path.join(dir, crypto.createHash('sha256').update(`${raw}\0${size}`).digest('hex').slice(0, 32));
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(file, '', { flag: 'wx' });
+    return false;
+  } catch (err) {
+    if (err.code !== 'EEXIST') return false;
+  }
+  try {
+    if (Date.now() - fs.lstatSync(file).mtimeMs < 60000) return true;
+    fs.utimesSync(file, new Date(), new Date());
+  } catch {}
+  return false;
+}
+function pruneClaims(root) {
+  const dir = claimDir(root);
+  if (!ownPath(root, dir)) return;
+  try {
+    for (const f of fs.readdirSync(dir)) {
+      if (Date.now() - fs.lstatSync(path.join(dir, f)).mtimeMs > 3600000) fs.rmSync(path.join(dir, f), { force: true });
+    }
+  } catch {}
 }
 
 // The Claude Code plugin runs these hooks in every folder. It stays quiet where this repo does not use Codehere: no
-// .codehere/config.json, one in the home folder or outside a git repo (Codehere 1.x kept ~/.codehere), or uninstall
-// ran here. An uninstall that ran during this session is reported when it ends, as without the plugin.
-// It also stays quiet for the events the repo's own hooks ran when this session started, so nothing runs twice.
-// With no record of that (deleted, or the plugin came on mid-session), it runs: running twice is safer than not at all.
-function pluginQuiet(root, start, input, event) {
-  const removed = root ? removedAt(root, false) : removedAt(start);
-  if (removed || !root || !fs.existsSync(paths(root).config)) return !(event === 'stop' && removed && sessionBegan(input) < Date.parse(removed));
-  if (samePlace(root, os.homedir()) || !isGitRepo(root)) return true;
-  const file = pluginRecordFile(root, input.session_id);
-  let rec = null;
-  try {
-    rec = JSON.parse(readOwn(root, file));
-  } catch {}
-  // a compaction keeps the session and its hooks; a new start or a resume reads them again
-  if (event === 'session-start' && !(input.source === 'compact' && rec)) {
-    let events = repoHookEvents(process.env.CLAUDE_PROJECT_DIR || input.cwd || root);
-    if (input.source === 'clear') {
-      // /clear keeps the hooks read when Claude Code started: an event counts only if it also did for the last session
-      const last = pluginRecords(root).sort((a, b) => b.at - a.at)[0];
-      if (last) events = events.filter((e) => last.repoRuns?.includes(e));
-    } else pluginRecords(root);
-    rec = { at: Date.now(), repoRuns: events };
-    try {
-      writePlain(root, file, JSON.stringify(rec) + '\n');
-    } catch {}
+// .codehere/, one in the home folder or outside a git repo (Codehere 1.x kept ~/.codehere), uninstall ran for this repo
+// on this machine, or no .codehere/config.json (uninstall removes it when it keeps the team's rules, so committing that
+// turns the plugin off for every teammate). A session that had config.json is still checked when it goes (deleted, a
+// checkout, a stash), as by the repo's own hooks. An uninstall during the session is reported when it ends.
+function pluginGate(root, start, input, event) {
+  const removed = removedAt(root || start);
+  if (removed) {
+    if (event === 'stop' && sessionBegan(input) < Date.parse(removed)) emitJson({ systemMessage: removedLine(removed) });
+    quiet();
   }
-  return Array.isArray(rec?.repoRuns) && rec.repoRuns.includes(input.hook_event_name || CLAUDE_EVENT[event]);
+  if (!root || samePlace(root, os.homedir()) || !isGitRepo(root)) quiet();
+  if (!fs.existsSync(paths(root).config) && !readState(root).sessions[input.session_id || 'default']) quiet();
 }
 
 // How the person and the agent run Codehere. The plugin's copy is not on PATH, so with the plugin they run
@@ -167,12 +169,9 @@ let CLI = 'codehere';
 
 export async function runHook(event, agent, via) {
   let input = readStdin();
+  const raw = JSON.stringify(input);
   const start = input.cwd || process.env.CLAUDE_PROJECT_DIR || process.cwd();
   const root = findRoot(start);
-  if (via === 'plugin') {
-    if (pluginQuiet(root, start, input, event)) quiet();
-    CLI = `npx codehere@${JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version}`;
-  }
   // Copilot also runs the hooks in .claude/settings.json, adding a `timestamp` Claude Code does
   // not send. When Copilot's own file runs Codehere for this event, these stay quiet so nothing
   // runs twice. Otherwise they are all Copilot has, and answer in its format.
@@ -181,14 +180,20 @@ export async function runHook(event, agent, via) {
     agent = 'copilot';
   }
   if (agent === 'copilot') input = fromCopilot(input);
+  if (via === 'plugin') {
+    pluginGate(root, start, input, event);
+    CLI = `npx codehere@${JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version}`;
+  }
   if (!root) {
     // uninstall ran while this session was open: its hooks still run, .codehere/ is gone
     const at = event === 'stop' && removedAt(start);
     if (at) emitJson({ systemMessage: removedLine(at) });
     quiet();
   }
+  if (agent !== 'codex' && agent !== 'copilot' && claimedElsewhere(root, raw, input.transcript_path)) quiet();
+  if (event === 'session-start' || event === 'stop') pruneClaims(root);
   try {
-    if (event === 'session-start') return sessionStart(root, input, agent);
+    if (event === 'session-start') return sessionStart(root, input, agent, via === 'plugin' && oldRepoHooks(process.env.CLAUDE_PROJECT_DIR || input.cwd || root));
     if (event === 'prompt') return promptSubmit(root, input);
     if (event === 'post-tool') return postTool(root, input, agent === 'codex' || agent === 'copilot' ? agent : 'claude');
     if (event === 'stop') return stop(root, input);
@@ -213,7 +218,7 @@ const choresNote = () => [
   'Never edit files in .codehere/ yourself, and do not commit or push them; the user does that.',
 ].join('\n');
 
-function sessionStart(root, input, agent) {
+function sessionStart(root, input, agent, oldHooks) {
   expireDrafts(root);
   const state = readState(root);
   const s = session(state, input.session_id);
@@ -291,6 +296,12 @@ function sessionStart(root, input, agent) {
     out.push(
       '',
       `Note for the user: Codehere's test check is off in this repo, because the test command \`${printable(cfg.testCommand)}\` is not approved on this machine. Mention this once, briefly: they can turn it on by running \`${CLI} approve\` in their own terminal. Do not run it for them.`
+    );
+  }
+  if (oldHooks) {
+    out.push(
+      '',
+      `Note for the user: this repo's own hooks run codehere ${printable(oldHooks)}, which does not know about the Codehere plugin, so both run each check. Mention this once, briefly: updating it fixes that (npm install -g codehere@latest).`
     );
   }
 

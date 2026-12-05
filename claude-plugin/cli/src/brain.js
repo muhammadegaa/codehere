@@ -355,12 +355,13 @@ export function markRemoved(root, removed = true) {
   fs.writeFileSync(file, JSON.stringify(all, null, 2) + '\n');
 }
 
-// When uninstall ran for dir or, with climb, a folder above it, else null.
-export function removedAt(dir, climb = true) {
+// When uninstall ran for the repo dir is in, else null: dir or a folder above it, up to the nearest one with .git, so a
+// repo inside another is not switched off by the outer one's uninstall.
+export function removedAt(dir) {
   for (let d = path.resolve(dir); ; d = path.dirname(d)) {
     const at = readAllApprovals(d).removed?.[repoKey(d)];
     if (typeof at === 'string') return at;
-    if (!climb || path.dirname(d) === d) return null;
+    if (fs.existsSync(path.join(d, '.git')) || path.dirname(d) === d) return null;
   }
 }
 

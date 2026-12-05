@@ -46,6 +46,14 @@ for (const dir of ['cli', 'cli/bin', 'cli/src']) {
   }
 }
 
+// Anything else at the plugin's top level goes out with it; a bin/ there would be put on Claude's PATH.
+const TOP = ['.claude-plugin', 'hooks', 'cli', 'README.md', 'LICENSE', '.DS_Store'];
+const extra = fs.readdirSync(plugin).filter((f) => !TOP.includes(f));
+if (extra.length) {
+  console.error(`claude-plugin/ holds files that are not part of the plugin: ${extra.join(', ')}. Remove them.`);
+  process.exit(1);
+}
+
 if (check && stale.length) {
   console.error(`claude-plugin/ is out of date with v2 ${version}: ${stale.join(', ')}. Run: node v2/scripts/build-plugin.mjs`);
   process.exit(1);

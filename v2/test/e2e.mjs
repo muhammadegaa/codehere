@@ -256,8 +256,9 @@ check('brief loads only once', !r.out.includes('Restart brief'), r.out);
 console.log('\n9. help card -> teammate -> lesson -> every agent');
 const fresh = { session_id: 's6', transcript_path: transcript, cwd: ana, hook_event_name: 'PostToolUse', tool_name: 'Bash', tool_input: { command: 'pnpm build' }, tool_response: { stderr: "Error: Cannot find module 'left-pad' imported from src/index.js" } };
 ch(['hook', 'session-start'], ana, { session_id: 's6', transcript_path: transcript, cwd: ana, hook_event_name: 'SessionStart', source: 'startup' });
-ch(['hook', 'post-tool'], ana, fresh);
-ch(['hook', 'post-tool'], ana, fresh);
+// each tool call has its own id, as Claude Code sends (two identical inputs are one event: claimedElsewhere)
+ch(['hook', 'post-tool'], ana, { ...fresh, tool_use_id: 'toolu_1' });
+ch(['hook', 'post-tool'], ana, { ...fresh, tool_use_id: 'toolu_2' });
 r = person(['help', 'Build fails: cannot find module left-pad'], ana);
 check('help card written', r.code === 0 && r.out.includes('Cannot find module'), r.out + r.err);
 check('help card redacts email', !r.out.includes('ana@example.com'));
@@ -5991,7 +5992,7 @@ section(['PLUGIN'], () => {
   for (const tool of ['npm', 'git']) fs.symlinkSync(fs.realpathSync(sh(`command -v ${tool}`, tmp).trim()), path.join(toolsDir, tool));
   const PATH_WITHOUT = [toolsDir, ...process.env.PATH.split(path.delimiter).filter((d) => !fs.existsSync(path.join(d, 'codehere')))].join(path.delimiter);
   const HP = (event, dir, input, env = {}) => {
-    const x = spawnSync('node', [BIN, 'hook', event, '--via', 'plugin'], { cwd: dir, input: JSON.stringify({ cwd: dir, ...input }), encoding: 'utf8', env: { ...process.env, COPILOT_CLI: '', PATH: PATH_WITH, ...env } });
+    const x = spawnSync('node', [BIN, 'hook', event, '--via', 'plugin'], { cwd: dir, input: JSON.stringify({ cwd: dir, ...input }), encoding: 'utf8', env: { ...process.env, COPILOT_CLI: '', CLAUDE_PROJECT_DIR: '', PATH: PATH_WITH, ...env } });
     return { code: x.status, out: x.stdout, err: x.stderr, j: x.stdout && event !== 'session-start' ? JSON.parse(x.stdout) : {} };
   };
   const { version } = JSON.parse(fs.readFileSync(path.join(path.dirname(BIN), '..', 'package.json'), 'utf8'));
@@ -6001,6 +6002,18 @@ section(['PLUGIN'], () => {
     'test/one.test.js': "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { one } from '../app.js';\n\ntest('one', () => {\n  assert.equal(one, 1);\n});\n",
   };
   const stopInput = (sid, active = false) => ({ session_id: sid, hook_event_name: 'Stop', stop_hook_active: active });
+  // Claude Code passes each hook the session's transcript, which grows between events; claims tell events apart by its size
+  const transcriptFor = (name, at = Date.now()) => {
+    const f = path.join(tmp, `${name}-transcript.jsonl`);
+    fs.writeFileSync(f, JSON.stringify({ type: 'user', timestamp: new Date(at).toISOString() }) + '\n');
+    return f;
+  };
+  // One event as Claude Code runs it in a repo with its own hooks and the plugin: both get the same input
+  const both = (event, dir, input, pluginFirst = false) => {
+    fs.appendFileSync(input.transcript_path, JSON.stringify({ type: 'assistant' }) + '\n');
+    const runs = pluginFirst ? [HP(event, dir, input), H(event, dir, input)] : [H(event, dir, input), HP(event, dir, input)];
+    return runs.map((x) => x.out + x.err);
+  };
 
   const pg0 = freshRepo('pg0', files);
   fs.writeFileSync(path.join(pg0, 'app.js'), 'export const one = 2;\n');
@@ -6018,42 +6031,37 @@ section(['PLUGIN'], () => {
   j = HP('stop', pg1, stopInput('pg1')).j;
   check('plugin, only the plugin runs Codehere: a failing test sends the agent back', j.decision === 'block', JSON.stringify(j));
 
-  // The same failing change in a repo where `codehere init` put the hooks in .claude/settings.json
+  // The same failing change in a repo where `codehere init` put the hooks in .claude/settings.json: Claude Code runs the
+  // repo's hooks and the plugin's for each event, and the one that claims it first handles it
   const pg2 = freshRepo('pg2', files);
   atTerminal('init --agent claude', pg2, 'y');
   sh('git add -A && git commit -qm codehere', pg2);
-  // Claude Code runs both SessionStart hooks; the plugin's records which events the repo's own hooks run
-  H('session-start', pg2, { session_id: 'pg2', hook_event_name: 'SessionStart', source: 'startup' });
-  r = HP('session-start', pg2, { session_id: 'pg2', hook_event_name: 'SessionStart', source: 'startup' });
-  check('plugin, the repo runs Codehere itself: the plugin session start says nothing', r.code === 0 && r.out === '', r.out);
+  const tr2 = transcriptFor('pg2');
+  let runs = both('session-start', pg2, { session_id: 'pg2', hook_event_name: 'SessionStart', source: 'startup', transcript_path: tr2 });
+  check('plugin, the repo runs Codehere itself: one session start speaks, the other says nothing', /Codehere is set up in this repo/.test(runs[0]) && runs[1] === '', JSON.stringify(runs));
   fs.writeFileSync(path.join(pg2, 'app.js'), 'export const one = 2;\n');
-  const viaPlugin = HP('stop', pg2, stopInput('pg2'));
-  check('plugin, the repo runs Codehere itself: the plugin stop hook says nothing', viaPlugin.code === 0 && viaPlugin.out === '', viaPlugin.out);
-  j = H('stop', pg2, stopInput('pg2')).j;
-  check("plugin, the repo runs Codehere itself: the repo's own stop hook still sends the agent back", j.decision === 'block', JSON.stringify(j));
+  runs = both('stop', pg2, { ...stopInput('pg2'), transcript_path: tr2 }, true);
+  const pg2Next = both('stop', pg2, { ...stopInput('pg2', true), transcript_path: tr2 });
+  check('plugin, the repo runs Codehere itself: each stop sends the agent back once, the second as 2 of 3', /"decision":"block"/.test(runs[0]) && /1 of 3/.test(runs[0]) && runs[1] === '' && /2 of 3/.test(pg2Next[0]) && pg2Next[1] === '', JSON.stringify([runs, pg2Next]));
   // Run twice, the after-tool hook would count each error twice and call a loop after two failures. Claude Code sends a
   // failed command with `error`, and gets the loop breaker on stderr.
-  const failInput = { session_id: 'pg2', hook_event_name: 'PostToolUseFailure', tool_name: 'Bash', tool_input: { command: 'npm test' }, error: 'Exit code 1\nAssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n\n2 !== 1\n\n    at TestContext.<anonymous> (test/one.test.js:6:10)' };
-  const repoRuns = [];
-  const pluginRuns = [];
-  for (let i = 0; i < 3; i++) {
-    const x = H('post-tool', pg2, failInput);
-    repoRuns.push(x.out + x.err);
-    if (i < 2) {
-      const y = HP('post-tool', pg2, failInput);
-      pluginRuns.push(y.out + y.err);
-    }
-  }
-  check('plugin, the repo runs Codehere itself: an error after each tool call is counted once, not twice', pluginRuns.join('') === '' && !/same error/.test(repoRuns[0] + repoRuns[1]) && /come back 3 times/.test(repoRuns[2]), JSON.stringify({ repoRuns, pluginRuns }));
+  const failInput = { session_id: 'pg2', hook_event_name: 'PostToolUseFailure', tool_name: 'Bash', tool_input: { command: 'npm test' }, transcript_path: tr2, error: 'Exit code 1\nAssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n\n2 !== 1\n\n    at TestContext.<anonymous> (test/one.test.js:6:10)' };
+  const counted = [0, 1, 2].map((i) => both('post-tool', pg2, failInput, i === 1).join(''));
+  check('plugin, the repo runs Codehere itself: an error after each tool call is counted once, not twice', !/same error/.test(counted[0] + counted[1]) && (counted[2].match(/come back 3 times/g) || []).length === 1, JSON.stringify(counted));
 
-  // Hooks only in .claude/settings.local.json count as the repo running Codehere too
+  // A repo whose hooks run a codehere from before 2.1.0, which does not claim events: both run, and the user is told
+  const cliReporting = (name, line) => {
+    const dir = path.join(tmp, name);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'codehere'), `#!/bin/sh\necho "${line}"\n`, { mode: 0o755 });
+    return [dir, ...process.env.PATH.split(path.delimiter)].join(path.delimiter);
+  };
   const pg3 = freshRepo('pg3', files);
   atTerminal('init --agent claude', pg3, 'y');
   fs.renameSync(path.join(pg3, '.claude/settings.json'), path.join(pg3, '.claude/settings.local.json'));
-  HP('session-start', pg3, { session_id: 'pg3', hook_event_name: 'SessionStart', source: 'startup' });
-  fs.writeFileSync(path.join(pg3, 'app.js'), 'export const one = 2;\n');
-  r = HP('stop', pg3, stopInput('pg3'));
-  check('plugin, hooks only in settings.local.json: the plugin stop hook says nothing', r.code === 0 && r.out === '', r.out);
+  r = HP('session-start', pg3, { session_id: 'pg3', hook_event_name: 'SessionStart', source: 'startup' }, { PATH: cliReporting('plugin-cli-204', 'codehere 2.0.4') });
+  const pg3New = HP('session-start', pg3, { session_id: 'pg3b', hook_event_name: 'SessionStart', source: 'startup' }, { PATH: cliReporting('plugin-cli-210', 'codehere 2.1.0') });
+  check("plugin, the repo's hooks run codehere 2.0.4: the user is told both run and to update it; with 2.1.0 nothing is said", /codehere 2\.0\.4, which does not know about the Codehere plugin/.test(r.out) && /Codehere is set up/.test(pg3New.out) && !/does not know about/.test(pg3New.out), r.out + pg3New.out);
 
   // Another tool's Stop hook in the repo settings does not stop the plugin
   const pg4 = freshRepo('pg4', files);
@@ -6153,27 +6161,33 @@ section(['PLUGIN'], () => {
   atTerminal('init --agent none', inner, 'y');
   r = HP('session-start', inner, { session_id: 'pgi', hook_event_name: 'SessionStart', source: 'startup' });
   check("plugin, a repo inside one where uninstall ran: the outer repo's uninstall does not switch it off", /Codehere is set up in this repo/.test(r.out), r.out);
+  r = H('stop', inner, stopInput('pgi'));
+  check("a repo inside one where uninstall ran: its finish check, with nothing changed, does not report the outer repo's uninstall", r.code === 0 && r.out === '', r.out);
+  // A repo inside it that never used Codehere: the plugin, in a session from before the uninstall, says nothing there
+  const inner2 = path.join(outer, 'inner2');
+  fs.mkdirSync(inner2, { recursive: true });
+  fs.writeFileSync(path.join(inner2, 'notes.md'), 'notes\n');
+  sh('git init -q && git add -A && git -c user.name=t -c user.email=t@t commit -qm init', inner2);
+  r = HP('stop', inner2, { ...stopInput('pgi2'), transcript_path: transcriptFor('pgi2', Date.now() - 86400000) });
+  check("plugin, a repo that never used Codehere inside one where uninstall ran: its stop says nothing", r.code === 0 && r.out === '', r.out);
 
   // Without a terminal, init --agent none names the npx command to approve with
   const pgn = freshRepo('pgn', files);
   r = ch(['init', '--agent', 'none'], pgn);
   check('init --agent none without a terminal: the approve hint is the npx command at this version', r.out.includes(`npx codehere@${version} approve`) && !/: codehere approve/.test(r.out), r.out);
 
-  // The repo's hooks ran when the session started. A change to the settings mid-session (another tool's hook in a
-  // pull, Codehere's own hooks removed) does not change what Claude Code runs, so the plugin stays quiet.
+  // Claude Code keeps the hooks it read at session start. A change to the settings mid-session (another tool's hook in
+  // a pull, Codehere's own hooks removed) changes nothing: each event is still handled once.
   const pg10 = freshRepo('pg10', files);
   atTerminal('init --agent claude', pg10, 'y');
   sh('git add -A && git commit -qm codehere', pg10);
-  H('session-start', pg10, { session_id: 'pg10', hook_event_name: 'SessionStart', source: 'startup' });
-  HP('session-start', pg10, { session_id: 'pg10', hook_event_name: 'SessionStart', source: 'startup' });
+  const tr10 = transcriptFor('pg10');
+  both('session-start', pg10, { session_id: 'pg10', hook_event_name: 'SessionStart', source: 'startup', transcript_path: tr10 });
   fs.writeFileSync(path.join(pg10, '.claude/settings.local.json'), JSON.stringify({ hooks: { PostToolUse: [{ matcher: 'Edit', hooks: [{ type: 'command', command: 'npx prettier --write .' }] }] } }));
-  const pg10Fail = { ...failInput, session_id: 'pg10' };
-  const pg10Runs = [HP('post-tool', pg10, pg10Fail), HP('post-tool', pg10, pg10Fail)].map((x) => x.out + x.err).join('');
-  fs.writeFileSync(path.join(pg10, 'app.js'), 'export const one = 2;\n');
-  const pg10Stop = HP('stop', pg10, stopInput('pg10'));
   fs.writeFileSync(path.join(pg10, '.claude/settings.json'), '{}\n');
-  const pg10Stop2 = HP('stop', pg10, stopInput('pg10'));
-  check('plugin, repo settings changed mid-session (a new hook, then Codehere removed): the plugin stays quiet', pg10Runs === '' && pg10Stop.out === '' && pg10Stop2.out === '', pg10Runs + pg10Stop.out + pg10Stop2.out);
+  fs.writeFileSync(path.join(pg10, 'app.js'), 'export const one = 2;\n');
+  runs = both('stop', pg10, { ...stopInput('pg10'), transcript_path: tr10 }, true);
+  check('plugin, repo settings changed mid-session (a new hook, then Codehere removed): the stop is still handled once', /"decision":"block"/.test(runs[0]) && /settings changed/.test(runs[0]) && runs[1] === '', JSON.stringify(runs));
 
   // An agent that writes settings that run Codehere and deletes Codehere's state does not switch the plugin off
   const pg11 = freshRepo('pg11', files);
@@ -6189,19 +6203,36 @@ section(['PLUGIN'], () => {
   const pg11b = HP('stop', pg11, stopInput('pg11')).j;
   check("plugin, settings that run Codehere added and Codehere's state deleted mid-session: the agent is still sent back", pg11a.decision === 'block' && pg11b.decision === 'block', JSON.stringify([pg11a, pg11b]));
 
-  // /clear starts a new session with the hooks Claude Code read at startup: repo hooks added since do not count
+  // /clear starts a new session with the hooks Claude Code read at startup. Repo hooks added since (a pull) do not run
+  // in it, even when another session in the repo started with them: the plugin still checks (round 3, M1)
   const pg12 = freshRepo('pg12', files);
   atTerminal('init --agent none', pg12, 'y');
   sh('git add -A && git commit -qm codehere', pg12);
-  HP('session-start', pg12, { session_id: 'pg12a', hook_event_name: 'SessionStart', source: 'startup' });
+  HP('session-start', pg12, { session_id: 'pg12a', hook_event_name: 'SessionStart', source: 'startup', transcript_path: transcriptFor('pg12a') });
   ch(['init', '--agent', 'claude'], pg12);
   sh('git add -A && git commit -qm "codehere for claude"', pg12);
-  HP('session-start', pg12, { session_id: 'pg12b', hook_event_name: 'SessionStart', source: 'clear' });
+  const tr12c = transcriptFor('pg12c');
+  both('session-start', pg12, { session_id: 'pg12c', hook_event_name: 'SessionStart', source: 'startup', transcript_path: tr12c });
+  const tr12b = transcriptFor('pg12b');
+  HP('session-start', pg12, { session_id: 'pg12b', hook_event_name: 'SessionStart', source: 'clear', transcript_path: tr12b });
   fs.writeFileSync(path.join(pg12, 'app.js'), 'export const one = 2;\n');
-  j = HP('stop', pg12, stopInput('pg12b')).j;
-  r = HP('session-start', pg12, { session_id: 'pg12c', hook_event_name: 'SessionStart', source: 'startup' });
-  const pg12c = HP('stop', pg12, stopInput('pg12c'));
-  check('plugin, repo hooks added before /clear: the new session is still checked; a fresh start leaves it to the repo hooks', j.decision === 'block' && r.out === '' && pg12c.out === '', JSON.stringify(j) + r.out + pg12c.out);
+  fs.appendFileSync(tr12b, '{}\n');
+  j = HP('stop', pg12, { ...stopInput('pg12b'), transcript_path: tr12b }).j;
+  const pg12c = both('stop', pg12, { ...stopInput('pg12c'), transcript_path: tr12c });
+  check('plugin, repo hooks added before /clear, another session started with them: both sessions are checked, each stop once', j.decision === 'block' && /"decision":"block"/.test(pg12c[0]) && pg12c[1] === '', JSON.stringify(j) + JSON.stringify(pg12c));
+
+  // Two sessions in a repo with its own hooks, one started where they do not run (a subfolder). A /clear in the other
+  // gives a session in which each stop is still handled once, so the 3 send-backs take 3 stops (round 3, M1)
+  const pg14 = freshRepo('pg14', files);
+  atTerminal('init --agent claude', pg14, 'y');
+  sh('git add -A && git commit -qm codehere', pg14);
+  both('session-start', pg14, { session_id: 'pg14a', hook_event_name: 'SessionStart', source: 'startup', transcript_path: transcriptFor('pg14a') });
+  HP('session-start', path.join(pg14, 'test'), { session_id: 'pg14b', hook_event_name: 'SessionStart', source: 'startup', transcript_path: transcriptFor('pg14b') });
+  const tr14 = transcriptFor('pg14c');
+  both('session-start', pg14, { session_id: 'pg14c', hook_event_name: 'SessionStart', source: 'clear', transcript_path: tr14 });
+  fs.writeFileSync(path.join(pg14, 'app.js'), 'export const one = 2;\n');
+  const pg14Runs = [0, 1, 2].map((i) => both('stop', pg14, { ...stopInput('pg14c', i > 0), transcript_path: tr14 }, i === 1));
+  check('plugin, /clear with another session open in the repo: each stop is handled once, sending the agent back 1, 2, then 3 of 3', pg14Runs.every((x, i) => new RegExp(`${i + 1} of 3`).test(x[0]) && x[1] === ''), JSON.stringify(pg14Runs));
 
   // An uninstall during the session is reported when it ends, as without the plugin
   const pg13 = freshRepo('pg13', files);
@@ -6214,6 +6245,67 @@ section(['PLUGIN'], () => {
   atTerminal('uninstall', pg13, 'y');
   r = HP('stop', pg13, { ...stopInput('pg13'), transcript_path: transcript });
   check('plugin, uninstall ran during the session: its end says so', /uninstall ran at/.test(r.out), r.out);
+
+  // A session resumed after uninstall began before it, by its transcript: its end says uninstall ran, and is not a check
+  // that can send the agent back (round 3, m2)
+  const pg18 = freshRepo('pg18', files);
+  atTerminal('init --agent none', pg18, 'y');
+  person(['rule', 'Prices are in cents'], pg18);
+  sh('git add -A && git commit -qm codehere', pg18);
+  const tr18 = transcriptFor('pg18', Date.now() - 2 * 86400000);
+  atTerminal('uninstall', pg18, 'y');
+  HP('session-start', pg18, { session_id: 'pg18', hook_event_name: 'SessionStart', source: 'resume', transcript_path: tr18 });
+  fs.writeFileSync(path.join(pg18, 'test/one.test.js'), fs.readFileSync(path.join(pg18, 'test/one.test.js'), 'utf8').replace("test('one'", "test.skip('one'"));
+  r = HP('stop', pg18, { ...stopInput('pg18'), transcript_path: tr18 });
+  check('plugin, a session resumed after uninstall: its end never sends the agent back', r.code === 0 && !/"decision"/.test(r.out) && !/skip/.test(r.out), r.out);
+
+  // config.json gone mid-session (deleted, a checkout of a commit from before Codehere): the session is still checked
+  // and the change reported, as by the repo's own hooks (round 3, M2)
+  const pg16 = freshRepo('pg16', files);
+  atTerminal('init --agent none', pg16, 'y');
+  sh('git add -A && git commit -qm codehere', pg16);
+  HP('session-start', pg16, { session_id: 'pg16', hook_event_name: 'SessionStart', source: 'startup' });
+  fs.writeFileSync(path.join(pg16, 'app.js'), 'export const one = 2;\n');
+  fs.rmSync(path.join(pg16, '.codehere/config.json'));
+  j = HP('stop', pg16, stopInput('pg16')).j;
+  sh('git checkout -q -- .', pg16);
+  HP('session-start', pg16, { session_id: 'pg16b', hook_event_name: 'SessionStart', source: 'startup' });
+  sh('git checkout -q HEAD~1', pg16);
+  fs.writeFileSync(path.join(pg16, 'app.js'), 'export const one = 2;\n');
+  const pg16b = HP('stop', pg16, stopInput('pg16b')).j;
+  check('plugin, .codehere/config.json deleted or checked out away mid-session: the agent is sent back and the change reported', [j, pg16b].every((x) => x.decision === 'block' && /config\.json/.test(JSON.stringify(x))), JSON.stringify([j, pg16b]));
+
+  // Copilot's camelCase session id is read before the plugin decides, so the session it started is found (round 3, n1)
+  const pg17 = freshRepo('pg17', files);
+  atTerminal('init --agent none', pg17, 'y');
+  sh('git add -A && git commit -qm codehere', pg17);
+  HP('session-start', pg17, { sessionId: 'pg17', timestamp: Date.now(), source: 'new' }, { COPILOT_CLI: '1' });
+  fs.writeFileSync(path.join(pg17, 'app.js'), 'export const one = 2;\n');
+  fs.rmSync(path.join(pg17, '.codehere/config.json'));
+  r = HP('stop', pg17, { sessionId: 'pg17', timestamp: Date.now() }, { COPILOT_CLI: '1' });
+  check('plugin under Copilot, config.json deleted mid-session: the session is still checked', /config\.json/.test(r.out), r.out);
+
+  // A claim lasts a minute: the same input with the same transcript within it is the same event, later a new one
+  const tr19 = transcriptFor('pg19');
+  HP('session-start', pg1, { session_id: 'pg19', hook_event_name: 'SessionStart', source: 'startup', transcript_path: tr19 });
+  fs.writeFileSync(path.join(pg1, 'app.js'), 'export const one = 3;\n');
+  fs.appendFileSync(tr19, '{}\n');
+  const first = HP('stop', pg1, { ...stopInput('pg19'), transcript_path: tr19 });
+  const again = HP('stop', pg1, { ...stopInput('pg19'), transcript_path: tr19 });
+  const claims = path.join(pg1, '.codehere/local/claims');
+  for (const f of fs.readdirSync(claims)) fs.utimesSync(path.join(claims, f), new Date(Date.now() - 120000), new Date(Date.now() - 120000));
+  const later = HP('stop', pg1, { ...stopInput('pg19'), transcript_path: tr19 });
+  check('plugin, a claimed event: the same input within a minute says nothing, a minute later it runs', first.j.decision === 'block' && again.code === 0 && again.out === '' && later.j.decision === 'block', JSON.stringify([first.j, again.out, later.j]));
+
+  // approve with no test command, run through npx (the plugin's users): the hint is the npx setup (round 3, n3)
+  const npxCli = path.join(tmp, '_npx', 'a1b2', 'node_modules', 'codehere');
+  for (const d of ['bin', 'src']) fs.cpSync(path.join(path.dirname(BIN), '..', d), path.join(npxCli, d), { recursive: true });
+  fs.copyFileSync(path.join(path.dirname(BIN), '..', 'package.json'), path.join(npxCli, 'package.json'));
+  const pg20 = freshRepo('pg20', { 'notes.md': 'notes\n' });
+  ch(['init', '--agent', 'none'], pg20);
+  const viaNpx = spawnSync('node', [path.join(npxCli, 'bin/codehere.js'), 'approve'], { cwd: pg20, input: '', encoding: 'utf8' }).stdout;
+  r = ch(['approve'], pg20);
+  check('approve with no test command: through npx the hint is the npx setup with --agent none, otherwise codehere init', viaNpx.includes(`npx codehere@${version} init --agent none --test "npm test"`) && r.out.includes('Set one: codehere init --test "npm test"'), viaNpx + r.out);
 });
 
 console.log('\nNot built yet: IDs on KNOWN_FAILING (2.1.0)');

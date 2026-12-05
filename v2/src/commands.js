@@ -273,7 +273,10 @@ async function askApproval(root, command) {
 export async function approve() {
   const root = requireRoot();
   const command = readConfig(root).testCommand;
-  if (!command) return console.log('No test command set. Set one: codehere init --test "npm test"');
+  // run through npx (the plugin's users): codehere is not on PATH, and the plugin runs the hooks
+  const npx = /[\\/]_npx[\\/]/.test(process.argv[1] || '');
+  const init = npx ? `npx codehere@${JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version} init --agent none` : 'codehere init';
+  if (!command) return console.log(`No test command set. Set one: ${init} --test "npm test"`);
   if (isApproved(root, command)) return console.log(`Already approved on this machine: ${printable(command)}`);
   if (!atTerminal()) {
     console.error('codehere approve asks you to confirm in your own terminal, not through an agent. Run it there.');
