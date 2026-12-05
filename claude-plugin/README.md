@@ -34,16 +34,16 @@ The plugin does nothing in a repo until it is set up. Once per repo, in your own
 
 ```
 cd your-project
-npx codehere@2.1.0-rc.6 init --agent none
+npx codehere@2.1.0-rc.7 init --agent none
 ```
 
-This finds your test command, writes `.codehere/`, adds `.codehere/local/` to `.gitignore`, and asks you to approve the command. `--agent none` writes no hook file, because the plugin runs the hooks. Commit `.codehere/` and `.gitignore`. Each teammate who installs the plugin runs `npx codehere@2.1.0-rc.6 approve` once in the repo.
+This finds your test command, writes `.codehere/`, adds `.codehere/local/` to `.gitignore`, and asks you to approve the command. `--agent none` writes no hook file, because the plugin runs the hooks. Commit `.codehere/` and `.gitignore`. Each teammate who installs the plugin runs `npx codehere@2.1.0-rc.7 approve` once in the repo.
 
-If the repo was set up with plain `codehere init`, its `.claude/settings.json` runs Codehere too. Each event is then handled by whichever of the two claims it first, and the other stays quiet, so nothing runs twice. The repo's hooks call the `codehere` on your `PATH`. If that is older than 2.1.0, both run every check until you update it (`npm install -g codehere@latest`), and Claude is told to tell you so when the session starts.
+If the repo was set up with plain `codehere init`, its `.claude/settings.json` runs Codehere too. Each event is then handled by whichever of the two claims it first, and the other stays quiet, so nothing runs twice. The repo's hooks call the `codehere` on your `PATH`. If that is older than 2.1.0, both run every check until you update it to the plugin's version, and Claude is told to tell you how when the session starts.
 
 ## What it runs, reads and sends
 
-- **Runs** your test command, only after you approve that exact command at your own terminal. Approvals are kept in `~/.config/codehere/approvals.json`, outside the repo, so nothing that arrives through git can approve a command. If a pull or the agent changes the command, the finish check skips it and tells you. It also runs `git` to read what changed. Claude runs `npx codehere` for the team commands (rule, lesson, help, reply, brief), at the plugin's own version.
+- **Runs** your test command, only after you approve that exact command at your own terminal. Approvals are kept in `~/.config/codehere/approvals.json`, outside the repo, so nothing that arrives through git can approve a command. If a pull or the agent changes the command, the finish check skips it and tells you. It also runs `git` to read what changed, and, when a session starts in a repo whose own hooks run Codehere, `codehere --version` to see which version they use. Claude runs `npx codehere` for the team commands (rule, lesson, help, reply, brief), at the plugin's own version.
 - **Reads** the hook input Claude Code passes: the session id, each prompt you type (to spot "still broken", a plain yes to a draft, or a vague request), and the command and output of Bash calls. Also your repo's files, `.codehere/`, and the session's transcript: its first line, to tell when the session began, and its end (up to 1 MB), to tell when a session is long.
 - **Writes** session state to `.codehere/local/`, which is git-ignored. It also adds the start version of changed test files to git's object store (`.git/objects`), so the finish check can compare them later. After a plain yes to a draft, it writes the rule, lesson or help card into `.codehere/`, for you to commit.
 - **Sends** nothing about you or your code. The hooks make no network calls. There is no account, no server and no telemetry. The `npx` commands download `codehere` from npm, like any npx command. The CLI has one optional network call, which the hooks never make: `--gemma` summaries for briefs and help cards, sent only to Ollama on this machine.
@@ -53,11 +53,11 @@ If the repo was set up with plain `codehere init`, its `.claude/settings.json` r
 - Without a test command, only the check for weakened tests runs.
 - A run where the test runner reports 0 passed gets no ✓.
 - The finish check checks the work of an agent doing its task. It is not a sandbox: an agent that sets out to defeat it through git's own machinery can hide a change from it. What the ✓ promises is in [finish-check-promise.md](https://github.com/muhammadegaa/codehere/blob/main/v2/docs/finish-check-promise.md).
-- Approvals are per folder. Each git worktree or extra clone needs its own `npx codehere@2.1.0-rc.6 approve`.
+- Approvals are per folder. Each git worktree or extra clone needs its own `npx codehere@2.1.0-rc.7 approve`.
 
 ## Uninstall
 
-`/plugin uninstall codehere@codehere` removes the plugin. `npx codehere@2.1.0-rc.6 uninstall` removes Codehere from a repo. When `.codehere/` holds your team's rules or lessons, it keeps them and removes `.codehere/config.json`; once you commit that, the plugin stays quiet in the repo for every teammate.
+`/plugin uninstall codehere@codehere` removes the plugin. `npx codehere@2.1.0-rc.7 uninstall` removes Codehere from a repo. When `.codehere/` holds your team's rules or lessons, it keeps them and removes `.codehere/config.json`; once you commit that, the plugin stays quiet in the repo for every teammate's new sessions. A session that started before that keeps its checks, also when it is resumed later.
 
 ## Reporting issues
 

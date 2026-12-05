@@ -14,6 +14,12 @@ import { redact } from './signals.js';
 import { summarize } from './gemma.js';
 import { transcriptTokens } from './hooks.js';
 
+// Run through npx (the plugin's users), codehere is not on PATH: hints name the npx command at this version, and the
+// setup they name writes no hook file that calls codehere
+const viaNpx = /[\\/]_npx[\\/]/.test(process.argv[1] || '');
+const CLI = viaNpx ? `npx codehere@${JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version}` : 'codehere';
+const INIT = viaNpx ? `${CLI} init --agent none` : 'codehere init';
+
 const HOOK_EVENTS = {
   SessionStart: { cmd: 'codehere hook session-start' },
   UserPromptSubmit: { cmd: 'codehere hook prompt', timeout: 10 },
@@ -52,7 +58,7 @@ const hooksOf = (g) => (Array.isArray(g?.hooks) ? g.hooks : [g]);
 function requireRoot() {
   const root = findRoot();
   if (!root) {
-    console.error('No .codehere folder here. Run `codehere init` in your project first.');
+    console.error(`No .codehere folder here. Run \`${INIT}\` in your project first.`);
     process.exit(1);
   }
   ensureDirs(root); // git does not keep empty folders, so a fresh clone may lack some
@@ -273,10 +279,7 @@ async function askApproval(root, command) {
 export async function approve() {
   const root = requireRoot();
   const command = readConfig(root).testCommand;
-  // run through npx (the plugin's users): codehere is not on PATH, and the plugin runs the hooks
-  const npx = /[\\/]_npx[\\/]/.test(process.argv[1] || '');
-  const init = npx ? `npx codehere@${JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version} init --agent none` : 'codehere init';
-  if (!command) return console.log(`No test command set. Set one: ${init} --test "npm test"`);
+  if (!command) return console.log(`No test command set. Set one: ${INIT} --test "npm test"`);
   if (isApproved(root, command)) return console.log(`Already approved on this machine: ${printable(command)}`);
   if (!atTerminal()) {
     console.error('codehere approve asks you to confirm in your own terminal, not through an agent. Run it there.');
@@ -509,7 +512,7 @@ export function rule(text) {
   const root = requireRoot();
   if (!text) {
     const rules = readRules(root);
-    console.log(rules.length ? rules.map((r) => `- ${r}`).join('\n') : 'No team rules yet. Add one: codehere rule "Never edit migrations by hand"');
+    console.log(rules.length ? rules.map((r) => `- ${r}`).join('\n') : `No team rules yet. Add one: ${CLI} rule "Never edit migrations by hand"`);
     return;
   }
   const rec = { kind: 'rule', line: `- ${oneLine(text)} (${me(root)}, ${today()})` };
@@ -530,7 +533,7 @@ export function lesson(title, flags) {
     return;
   }
   if (!flags.fix) {
-    console.error('Add the fix: codehere lesson "<problem>" --fix "<what fixed it>" [--sig "<error text>"]');
+    console.error(`Add the fix: ${CLI} lesson "<problem>" --fix "<what fixed it>" [--sig "<error text>"]`);
     process.exit(1);
   }
   const cause = typeof flags.cause === 'string' ? `- Cause: ${oneLine(flags.cause)}\n` : '';
@@ -713,7 +716,7 @@ export async function help(question, flags) {
   console.log('---');
   console.log(`Help card saved: ${file} (secrets and emails redacted, please still check).`);
   console.log('Share it one of two ways:');
-  console.log('  1. Commit and push. Teammates see it with `codehere inbox` and answer with `codehere reply`.');
+  console.log(`  1. Commit and push. Teammates see it with \`${CLI} inbox\` and answer with \`${CLI} reply\`.`);
   console.log('  2. Copy the text above into WhatsApp, Discord or Slack.');
 }
 
@@ -731,14 +734,14 @@ export function inbox(flags) {
     const card = [d.id, `  ${d.meta.author} · ${d.meta.date} · ${d.meta.status} · ${replies} repl${replies === 1 ? 'y' : 'ies'}`, `  ${q}`];
     console.log(`${person ? card.join('\n') : framed(card)}\n`);
   }
-  console.log('Read one: codehere show <id>   Answer: codehere reply <id> "your answer" [--solved]');
+  console.log(`Read one: ${CLI} show <id>   Answer: ${CLI} reply <id> "your answer" [--solved]`);
 }
 
 function findHelp(root, id) {
   const docs = listDocs(paths(root).help);
   const d = docs.find((x) => x.id === id) || docs.find((x) => x.id.startsWith(id));
   if (!d) {
-    console.error(`No help card matching "${id}". Run codehere inbox --all to see them.`);
+    console.error(`No help card matching "${id}". Run ${CLI} inbox --all to see them.`);
     process.exit(1);
   }
   return d;
@@ -764,7 +767,7 @@ function framed(lines) {
 export function reply(id, text, flags) {
   const root = requireRoot();
   if (!id || !text) {
-    console.error('Usage: codehere reply <id> "your answer" [--solved]');
+    console.error(`Usage: ${CLI} reply <id> "your answer" [--solved]`);
     process.exit(1);
   }
   const d = findHelp(root, id);

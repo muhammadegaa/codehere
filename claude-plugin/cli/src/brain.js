@@ -302,6 +302,12 @@ function approvalsFile(root) {
   return realish(file).startsWith(repoKey(root) + path.sep) ? null : file;
 }
 
+// Codehere's folder on this machine, where the approvals are kept; null when it would be inside dir's repo
+export function codehereHome(dir) {
+  const file = approvalsFile(dir);
+  return file && path.dirname(file);
+}
+
 function readAllApprovals(root) {
   try {
     const all = JSON.parse(fs.readFileSync(approvalsFile(root), 'utf8'));

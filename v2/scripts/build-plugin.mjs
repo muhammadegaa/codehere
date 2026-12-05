@@ -37,18 +37,20 @@ for (const [rel, text] of want) {
     fs.writeFileSync(file, text);
   }
 }
-for (const dir of ['cli', 'cli/bin', 'cli/src']) {
-  const at = path.join(plugin, dir);
-  for (const f of fs.existsSync(at) ? fs.readdirSync(at) : []) {
-    if (want.has(`${dir}/${f}`) || (dir === 'cli' && ['bin', 'src'].includes(f))) continue;
-    stale.push(`${dir}/${f} (not in v2)`);
-    if (!check) fs.rmSync(path.join(at, f), { recursive: true, force: true });
+// Every other file in the plugin folder would go out with it (a bin/ there is even put on Claude's PATH). One under cli/
+// is left from an older v2 and is removed; any other is reported.
+const OWN = ['hooks/hooks.json'];
+const walk = (dir) =>
+  fs.readdirSync(path.join(plugin, dir), { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(path.posix.join(dir, e.name)) : [path.posix.join(dir, e.name)]));
+const extra = [];
+for (const rel of walk('')) {
+  if (want.has(rel) || OWN.includes(rel) || path.basename(rel) === '.DS_Store') continue;
+  if (!rel.startsWith('cli/')) extra.push(rel);
+  else {
+    stale.push(`${rel} (not in v2)`);
+    if (!check) fs.rmSync(path.join(plugin, rel), { force: true });
   }
 }
-
-// Anything else at the plugin's top level goes out with it; a bin/ there would be put on Claude's PATH.
-const TOP = ['.claude-plugin', 'hooks', 'cli', 'README.md', 'LICENSE', '.DS_Store'];
-const extra = fs.readdirSync(plugin).filter((f) => !TOP.includes(f));
 if (extra.length) {
   console.error(`claude-plugin/ holds files that are not part of the plugin: ${extra.join(', ')}. Remove them.`);
   process.exit(1);
