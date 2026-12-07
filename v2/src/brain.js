@@ -362,12 +362,13 @@ export function markRemoved(root, removed = true) {
 }
 
 // When uninstall ran for the repo dir is in, else null: dir or a folder above it, up to the nearest one with .git, so a
-// repo inside another is not switched off by the outer one's uninstall.
-export function removedAt(dir) {
+// repo inside another is not switched off by the outer one's uninstall. With climb false, dir alone: a .codehere/ there
+// is its own setup, whatever ran above it.
+export function removedAt(dir, climb = true) {
   for (let d = path.resolve(dir); ; d = path.dirname(d)) {
     const at = readAllApprovals(d).removed?.[repoKey(d)];
     if (typeof at === 'string') return at;
-    if (fs.existsSync(path.join(d, '.git')) || path.dirname(d) === d) return null;
+    if (!climb || fs.existsSync(path.join(d, '.git')) || path.dirname(d) === d) return null;
   }
 }
 

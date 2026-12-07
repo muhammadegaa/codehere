@@ -302,11 +302,13 @@ const README_MD = [
   '',
   '- `rules.md`: team rules every agent session loads',
   '- `lessons/`: errors someone already solved; shown to the agent only when the same error appears',
-  '- `help/`: help cards; teammates see them with `codehere inbox`',
+  '- `help/`: help cards; teammates see them with `codehere inbox`, or `npx codehere inbox` with the Claude Code plugin',
   '- `briefs/`: restart briefs for fresh sessions',
   '- `local/`: this machine only (git-ignored)',
   '',
 ].join('\n');
+// 2.0 and the 2.1.0 release candidates up to rc.7: uninstall still counts it as unedited
+const README_MD_207 = README_MD.replace(', or `npx codehere inbox` with the Claude Code plugin', '');
 
 export async function init(flags) {
   const names = flags.agent === undefined ? ['claude'] : String(flags.agent === true ? '' : flags.agent).split(',').map((x) => x.trim().toLowerCase());
@@ -328,7 +330,7 @@ export async function init(flags) {
   const targets = [pp.base, pp.config, pp.rules, path.join(pp.base, 'README.md'), pp.lessons, pp.help, pp.briefs, pp.local, ...[pp.lessons, pp.help, pp.briefs].map((d) => path.join(d, '.gitkeep')), path.join(root, '.gitignore'), ...agents.map((a) => path.join(root, a.file))];
   const linked = targets.find((f) => !ownPath(root, f));
   if (linked) {
-    console.error(`Codehere: ${path.relative(root, linked)} is a link or under one (a teammate may have committed it). Nothing was written. Remove the link and run codehere init again.`);
+    console.error(`Codehere: ${path.relative(root, linked)} is a link or under one (a teammate may have committed it). Nothing was written. Remove the link and run ${INIT} again.`);
     process.exit(1);
   }
   // ...and each is what init expects (a folder, a plain file, settings it can add hooks to), or
@@ -489,7 +491,7 @@ export async function uninstall() {
       return false; // a link counts as edited, so .codehere/ is kept
     }
   };
-  const edited = [[p.rules, [RULES_MD, RULES_MD_203]], [readme, [README_MD]]].filter(([f, texts]) => fs.existsSync(f) && !texts.some((t) => unchanged(f, t))).map(([f]) => path.basename(f));
+  const edited = [[p.rules, [RULES_MD, RULES_MD_203]], [readme, [README_MD, README_MD_207]]].filter(([f, texts]) => fs.existsSync(f) && !texts.some((t) => unchanged(f, t))).map(([f]) => path.basename(f));
   const held = [[rules, 'rule'], [docs[0], 'lesson'], [docs[1], 'help card'], [docs[2], 'brief'], [other, 'other file']].filter(([n]) => n).map(([n, w]) => count(n, w));
   if (!rules) held.push(...edited.map((f) => `an edited ${f}`));
   else if (edited.includes('README.md')) held.push('an edited README.md');
@@ -801,11 +803,12 @@ export function status() {
   const { state, s } = lastSession(root);
   const p = paths(root);
   console.log('Codehere status');
-  console.log(`- Agents: ${installedAgents(root).map((a) => a.name).join(', ') || 'none (codehere init --agent claude,codex)'}`);
+  // through npx there is no codehere on PATH for agent hooks to call: the plugin runs them
+  console.log(`- Agents: ${installedAgents(root).map((a) => a.name).join(', ') || (viaNpx ? 'none (the Codehere plugin for Claude Code runs them)' : 'none (codehere init --agent claude,codex)')}`);
   console.log(`- Team rules: ${readRules(root).length}`);
   console.log(`- Team lessons: ${listDocs(p.lessons).length}`);
   console.log(`- Open help requests: ${listDocs(p.help).filter((d) => d.meta.status === 'open').length}`);
-  const approval = isApproved(root, cfg.testCommand) ? 'approved on this machine' : 'not approved on this machine (codehere approve)';
+  const approval = isApproved(root, cfg.testCommand) ? 'approved on this machine' : `not approved on this machine (${CLI} approve)`;
   console.log(`- Test check on "done": ${cfg.testCommand && cfg.verifyOnStop ? `${printable(cfg.testCommand)} · ${approval}` : 'off'}`);
   if (state.lastGreen) console.log(`- Last green: ${state.lastGreen.commit.slice(0, 8)} at ${state.lastGreen.at.slice(0, 16)}`);
   if (s) {

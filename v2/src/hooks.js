@@ -113,21 +113,22 @@ function sessionBegan(transcript) {
 // Claude Code runs the plugin's hooks and a repo's own (from `codehere init`) side by side, with the same input. The
 // first to claim an event handles it, and the other stays quiet, so nothing runs twice. Two events differ in their input
 // (a tool call's id, a prompt's id) and in the transcript's size, which grows between them. At a session's start the
-// transcript may not be written yet, and counts as size -1. A claim more than a minute old no longer counts. Claims go in .codehere/local/claims/, or, when
-// .codehere/ is gone (an uninstall during the session), next to the approvals outside the repo. Without a transcript or
-// a place to write the claim, the hook runs.
+// transcript may not be written yet, and counts as size -1, as it does for Copilot, which sends one only at Stop and
+// stamps each event with the time. A claim more than a minute old no longer counts. Claims go in .codehere/local/claims/,
+// or, when .codehere/ is gone (an uninstall during the session), next to the approvals outside the repo. Without a
+// transcript or a place to write the claim, the hook runs.
 const claimDir = (root) => path.join(paths(root).local, 'claims');
 function claimsAt(root, start) {
   if (root) return ownPath(root, claimDir(root)) ? claimDir(root) : null;
   const home = codehereHome(start);
   return home && path.join(home, 'claims');
 }
-function claimKey(raw, transcript, starting) {
+function claimKey(raw, transcript, unwritten) {
   let size = -1;
   try {
     size = fs.statSync(transcript).size;
   } catch {
-    if (!starting) return null;
+    if (!unwritten) return null;
   }
   return crypto.createHash('sha256').update(`${raw}\0${size}`).digest('hex').slice(0, 32);
 }
@@ -166,7 +167,9 @@ function pruneClaims(dir) {
 // (uninstall removes it when it keeps the team's rules, so committing that turns the plugin off for teammates' new
 // sessions).
 function pluginGate(root, input) {
-  if (readState(root).sessions[input.session_id || 'default']) return;
+  const sid = input.session_id || 'default';
+  // state.json, or the record kept from the session's start when state.json lost it, as at the stop (round 5, M1)
+  if (readState(root).sessions[sid] || fs.existsSync(recordFile(root, { record: recordName(sid) }))) return;
   if (samePlace(root, os.homedir()) || !isGitRepo(root) || !fs.existsSync(paths(root).config)) quiet();
 }
 
@@ -179,7 +182,8 @@ export async function runHook(event, agent, via) {
   let input = readStdin();
   // read first, so hooks started together for one event read the transcript's size at about the same moment
   const transcript = input.transcript_path || input.transcriptPath;
-  const key = agent !== 'codex' && transcript ? claimKey(JSON.stringify(input), transcript, event === 'session-start') : null;
+  const stamped = 'timestamp' in input; // Copilot: each event stamped with the time, a transcript only at Stop
+  const key = agent !== 'codex' && (transcript || stamped) ? claimKey(JSON.stringify(input), transcript, event === 'session-start' || stamped) : null;
   const start = input.cwd || process.env.CLAUDE_PROJECT_DIR || process.cwd();
   const root = findRoot(start);
   // Copilot also runs the hooks in .claude/settings.json, adding a `timestamp` Claude Code does
@@ -192,11 +196,13 @@ export async function runHook(event, agent, via) {
   if (agent === 'copilot') input = fromCopilot(input);
   // Uninstall ran for this repo on this machine: its checks are removed. A session open when it ran still runs its
   // hooks; its end says so, once, and nothing else runs. The plugin, on in every session, says it only for a session
-  // that began before the uninstall.
-  const removed = removedAt(root || start);
+  // that began before the uninstall. A .codehere/ set up since, in a folder below, is checked (round 5, m2).
+  const removed = root ? removedAt(root, false) : removedAt(start);
   if (removed) {
+    const claims = claimsAt(root, start);
+    if (event === 'session-start' || event === 'stop') pruneClaims(claims);
     const report = event === 'stop' && (via !== 'plugin' || sessionBegan(transcript) < Date.parse(removed));
-    if (report && !claimedElsewhere(claimsAt(root, start), key)) emitJson({ systemMessage: removedLine(removed) });
+    if (report && !claimedElsewhere(claims, key)) emitJson({ systemMessage: removedLine(removed) });
     quiet();
   }
   if (!root) quiet();
@@ -410,10 +416,15 @@ function settingsSnapshot(root) {
     // XDG_CONFIG_HOME, where approvals are kept. A missing file has none of them.
     // Codex keeps what it saves in the user's own config, so .codex/ files count whole.
     // Copilot's settings files in .github/copilot/ count like .claude/; its hooks file is ours.
+    // enabledPlugins counts only for the Codehere plugin, and only when set, so a snapshot from before it counted
+    // still matches (round 5, M2).
     if (f.startsWith('.claude/') || f.startsWith('.github/copilot/')) {
       try {
         const j = JSON.parse(text ?? '{}');
-        text = JSON.stringify([j.hooks ?? null, j.disableAllHooks ?? null, j.env ?? null]);
+        const parts = [j.hooks ?? null, j.disableAllHooks ?? null, j.env ?? null];
+        const ours = isMap(j.enabledPlugins) ? Object.entries(j.enabledPlugins).filter(([k]) => k.startsWith('codehere@')).sort() : [];
+        if (ours.length) parts.push(ours);
+        text = JSON.stringify(parts);
       } catch {}
     }
     snap[f] = text == null ? null : crypto.createHash('sha256').update(text).digest('hex');

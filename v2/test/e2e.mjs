@@ -1213,8 +1213,10 @@ check('--agent claude,codex,copilot installs all three', r.code === 0 && copilot
 
 // The scenario of section 23 on inputs recorded from Copilot CLI 1.0.105
 const copilotRec = fixture('copilot-cli-1.0.105.jsonl');
-const cop = (event, dir, sid, extra = {}) => ({ ...copilotRec.find((x) => x.format === 'camel' && x.event === event).input, cwd: dir, sessionId: sid, ...extra });
-const copClaudeFile = (event, dir, sid, extra = {}) => ({ ...copilotRec.find((x) => x.format === 'claude-file' && x.event === event).input, cwd: dir, session_id: sid, ...extra });
+// Copilot stamps each event with the time it happened, so each replayed event gets a time of its own
+let copNow = Date.now();
+const cop = (event, dir, sid, extra = {}) => ({ ...copilotRec.find((x) => x.format === 'camel' && x.event === event).input, cwd: dir, sessionId: sid, timestamp: ++copNow, ...extra });
+const copClaudeFile = (event, dir, sid, extra = {}) => ({ ...copilotRec.find((x) => x.format === 'claude-file' && x.event === event).input, cwd: dir, session_id: sid, timestamp: new Date(++copNow).toISOString(), ...extra });
 const HC = (event, dir, input, agent, env = {}) => {
   const x = spawnSync('node', [BIN, 'hook', event, ...(agent ? ['--agent', agent] : [])], { cwd: dir, input: JSON.stringify(input), encoding: 'utf8', env: { ...process.env, COPILOT_CLI: '', ...env } });
   let j = {};
@@ -6378,6 +6380,80 @@ section(['PLUGIN'], () => {
   // the other hints through npx name it too (round 4, n9)
   const npxHints = [npxRun(['rule'], pg20).stdout, npxRun(['show', 'nope'], pg20).stderr, npxRun(['rule', 'x'], tmp).stderr].join('\n');
   check('through npx, the hints name npx at this version: rule, show and a folder with no .codehere/', npxHints.includes(`Add one: npx codehere@${version} rule`) && npxHints.includes(`Run npx codehere@${version} inbox --all`) && npxHints.includes(`Run \`npx codehere@${version} init --agent none\``) && !/[^@\d.]codehere (rule|inbox|init)/.test(npxHints.replaceAll(`npx codehere@${version}`, '')), npxHints);
+  // status, and the .codehere/README.md that init writes, name npx too (round 5, m3)
+  const pg31 = freshRepo('pg31', files);
+  npxRun(['init', '--agent', 'none', '--test', 'npm test'], pg31);
+  const npxStatus = npxRun(['status'], pg31).stdout;
+  const readme31 = fs.readFileSync(path.join(pg31, '.codehere/README.md'), 'utf8');
+  check('through npx, status and .codehere/README.md name npx', npxStatus.includes('none (the Codehere plugin for Claude Code runs them)') && npxStatus.includes(`(npx codehere@${version} approve)`) && readme31.includes('`npx codehere inbox`'), npxStatus + readme31);
+  // a .codehere/README.md written before that still counts as unedited at uninstall
+  const pg32 = freshRepo('pg32', files);
+  atTerminal('init --agent none', pg32, 'y');
+  fs.writeFileSync(path.join(pg32, '.codehere/README.md'), readme31.replace(/^- `help\/`.*$/m, '- `help/`: help cards; teammates see them with `codehere inbox`'));
+  atTerminal('uninstall', pg32, 'y');
+  check('uninstall: a .codehere/README.md from 2.0 and the 2.1.0 release candidates is not an edit', !fs.existsSync(path.join(pg32, '.codehere')), fs.existsSync(path.join(pg32, '.codehere')) ? fs.readdirSync(path.join(pg32, '.codehere')).join() : '');
+
+  // The agent deletes state.json too: the session's record, kept from its start, still shows the session started
+  // checked, as for the repo's own hooks (round 5, M1)
+  const pg27 = ['config', 'bare'].map((how) => {
+    const d = freshRepo(`pg27${how}`, files);
+    atTerminal('init --agent none', d, 'y');
+    sh('git add -A && git commit -qm codehere', d);
+    HP('session-start', d, { session_id: `pg27${how}`, hook_event_name: 'SessionStart', source: 'startup' });
+    fs.writeFileSync(path.join(d, 'app.js'), 'export const one = 2;\n');
+    fs.rmSync(path.join(d, '.codehere/local/state.json'));
+    if (how === 'config') fs.rmSync(path.join(d, '.codehere/config.json'));
+    else sh('git config core.bare true', d);
+    return HP('stop', d, stopInput(`pg27${how}`)).j;
+  });
+  check("plugin, the agent deletes Codehere's state.json and config.json, or state.json and sets core.bare: the agent is still sent back", pg27.every((x) => x.decision === 'block'), JSON.stringify(pg27));
+
+  // Turning the plugin off in the repo's Claude Code settings is reported like removing its hooks; another plugin's
+  // entry is not Codehere's (round 5, M2)
+  const pg28 = ['codehere@codehere', 'other@tools'].map((name, i) => {
+    const d = freshRepo(`pg28-${i}`, files);
+    atTerminal('init --agent none', d, 'y');
+    sh('git add -A && git commit -qm codehere', d);
+    HP('session-start', d, { session_id: `pg28-${i}`, hook_event_name: 'SessionStart', source: 'startup' });
+    fs.writeFileSync(path.join(d, 'notes.md'), 'notes\n');
+    fs.mkdirSync(path.join(d, '.claude'), { recursive: true });
+    fs.writeFileSync(path.join(d, '.claude/settings.json'), JSON.stringify({ enabledPlugins: { [name]: false } }));
+    return HP('stop', d, stopInput(`pg28-${i}`)).j;
+  });
+  check('plugin, the agent turns the plugin off in .claude/settings.json: reported and sent back; another plugin turned off is not', pg28[0].decision === 'block' && /settings\.json/.test(pg28[0].reason) && !pg28[1].decision && /✓/.test(pg28[1].systemMessage || ''), JSON.stringify(pg28));
+
+  // Copilot sends the hooks in .claude/settings.json no transcript before Stop; its timestamp tells events apart, so
+  // the plugin and the repo's hooks still share each event (round 5, m1)
+  const pg29 = freshRepo('pg29', files);
+  atTerminal('init --agent claude', pg29, 'y');
+  sh('git add -A && git commit -qm codehere', pg29);
+  const cop29 = (event, input) => [H(event, pg29, input, { COPILOT_CLI: '1' }), HP(event, pg29, input, { COPILOT_CLI: '1' })].map((x) => x.out + x.err);
+  const said29 = cop29('session-start', { hook_event_name: 'SessionStart', session_id: 'pg29', timestamp: new Date().toISOString(), source: 'new' });
+  const fail29 = (i) => cop29('post-tool', { hook_event_name: 'PostToolUse', session_id: 'pg29', timestamp: new Date(Date.now() + i).toISOString(), tool_name: 'Bash', tool_input: { command: 'npm test' }, tool_result: { result_type: 'success', text_result_for_llm: 'AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n\n2 !== 1\n\n    at TestContext.<anonymous> (test/one.test.js:6:10)' } }).join('');
+  const counted29 = [0, 1, 2].map(fail29);
+  check('Copilot running the plugin and the repo hooks, no transcript yet: one session start speaks, and each error is counted once', said29.filter((x) => /Codehere is set up/.test(x)).length === 1 && !/same error/.test(counted29[0] + counted29[1]) && (counted29[2].match(/come back 3 times/g) || []).length === 1, JSON.stringify([said29, counted29]));
+
+  // A folder set up after an uninstall at the top of its repo: its own setup counts, not the note above it (round 5, m2)
+  const pg30 = freshRepo('pg30', files);
+  atTerminal('init --agent none', pg30, 'y');
+  atTerminal('uninstall', pg30, 'y');
+  const pkg30 = path.join(pg30, 'pkg');
+  fs.mkdirSync(path.join(pkg30, 'test'), { recursive: true });
+  for (const [f, text] of Object.entries(files)) fs.writeFileSync(path.join(pkg30, f), text);
+  atTerminal('init --agent none', pkg30, 'y');
+  sh('git add -A && git commit -qm pkg', pg30);
+  r = HP('session-start', pkg30, { session_id: 'pg30', hook_event_name: 'SessionStart', source: 'startup' });
+  fs.writeFileSync(path.join(pkg30, 'app.js'), 'export const one = 2;\n');
+  j = HP('stop', pkg30, stopInput('pg30')).j;
+  const pg30Repo = H('stop', pkg30, stopInput('pg30', true)).j;
+  check('a folder set up after an uninstall at the top of its repo is checked, by the plugin and by repo hooks', fs.existsSync(path.join(pg30, '.codehere')) === false && /Codehere is set up/.test(r.out) && j.decision === 'block' && pg30Repo.decision === 'block', JSON.stringify([r.out, j, pg30Repo]));
+
+  // Claims kept next to the approvals (.codehere/ gone after an uninstall) are pruned after an hour too (round 5, n3)
+  const homeClaims = path.join(process.env.XDG_CONFIG_HOME, 'codehere', 'claims');
+  const oldHome = fs.existsSync(homeClaims) ? fs.readdirSync(homeClaims) : [];
+  for (const f of oldHome) fs.utimesSync(path.join(homeClaims, f), longAgo, longAgo);
+  both('stop', pg23, { ...stopInput('pg23', true), transcript_path: tr23 });
+  check('claims kept next to the approvals are pruned at a stop once an hour old', oldHome.length > 0 && oldHome.every((f) => !fs.existsSync(path.join(homeClaims, f))), JSON.stringify([oldHome.length, fs.existsSync(homeClaims) && fs.readdirSync(homeClaims)]));
 });
 
 console.log('\nNot built yet: IDs on KNOWN_FAILING (2.1.0)');
