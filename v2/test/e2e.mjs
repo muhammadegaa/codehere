@@ -6454,6 +6454,32 @@ section(['PLUGIN'], () => {
   for (const f of oldHome) fs.utimesSync(path.join(homeClaims, f), longAgo, longAgo);
   both('stop', pg23, { ...stopInput('pg23', true), transcript_path: tr23 });
   check('claims kept next to the approvals are pruned at a stop once an hour old', oldHome.length > 0 && oldHome.every((f) => !fs.existsSync(path.join(homeClaims, f))), JSON.stringify([oldHome.length, fs.existsSync(homeClaims) && fs.readdirSync(homeClaims)]));
+
+  // Without git on PATH the plugin cannot tell a repo from a plain folder. Where Codehere is set up it runs, so its
+  // stop says the finish check did not run, as the repo's own hooks do (round 6, m1).
+  const noGit33 = path.join(tmp, 'plugin-no-git-bin');
+  fs.mkdirSync(noGit33, { recursive: true });
+  fs.symlinkSync(process.execPath, path.join(noGit33, 'node'));
+  const pg33 = freshRepo('pg33', files);
+  atTerminal('init --agent none', pg33, 'y');
+  sh('git add -A && git commit -qm pg33', pg33);
+  fs.writeFileSync(path.join(pg33, 'app.js'), 'export const one = 2;\n');
+  r = HP('session-start', pg33, { session_id: 'pg33', hook_event_name: 'SessionStart', source: 'startup' }, { PATH: noGit33 });
+  j = HP('stop', pg33, stopInput('pg33'), { PATH: noGit33 }).j;
+  check('without git on PATH the plugin runs where Codehere is set up, and its stop says the check did not run', r.out.trim() !== '' && j.systemMessage === 'codehere ⊘ git not found · the finish check did not run', JSON.stringify([r.out, j]));
+
+  // build-plugin --check reads a plugin file through a link the same as the file, but the link breaks once the
+  // plugin is installed without what it points to (round 6, n5)
+  const bp = path.join(tmp, 'build-plugin-copy');
+  const top = path.resolve(path.dirname(BIN), '..', '..');
+  for (const d of ['v2/bin', 'v2/src', 'v2/scripts', 'claude-plugin']) fs.cpSync(path.join(top, d), path.join(bp, d), { recursive: true });
+  for (const f of ['v2/package.json', 'v2/LICENSE']) fs.copyFileSync(path.join(top, f), path.join(bp, f));
+  const bpCheck = () => spawnSync('node', [path.join(bp, 'v2/scripts/build-plugin.mjs'), '--check'], { encoding: 'utf8' });
+  const bpFiles = bpCheck();
+  fs.rmSync(path.join(bp, 'claude-plugin/cli/src/hooks.js'));
+  fs.symlinkSync(path.join(bp, 'v2/src/hooks.js'), path.join(bp, 'claude-plugin/cli/src/hooks.js'));
+  const bpLink = bpCheck();
+  check('build-plugin --check fails when a plugin file is a link', bpFiles.status === 0 && bpLink.status === 1 && bpLink.stderr.includes('cli/src/hooks.js'), JSON.stringify([bpFiles.status, bpFiles.stderr, bpLink.status, bpLink.stdout, bpLink.stderr]));
 });
 
 console.log('\nNot built yet: IDs on KNOWN_FAILING (2.1.0)');

@@ -165,12 +165,13 @@ function pruneClaims(dir) {
 // the folder as a repo), as by the repo's own hooks. Otherwise the plugin stays quiet where this repo does not use
 // Codehere: one in the home folder or outside a git repo (Codehere 1.x kept ~/.codehere), or no .codehere/config.json
 // (uninstall removes it when it keeps the team's rules, so committing that turns the plugin off for teammates' new
-// sessions).
+// sessions). Without git it cannot tell a repo from a folder, and runs, so the stop says the check did not run
+// (round 6, m1).
 function pluginGate(root, input) {
   const sid = input.session_id || 'default';
   // state.json, or the record kept from the session's start when state.json lost it, as at the stop (round 5, M1)
   if (readState(root).sessions[sid] || fs.existsSync(recordFile(root, { record: recordName(sid) }))) return;
-  if (samePlace(root, os.homedir()) || !isGitRepo(root) || !fs.existsSync(paths(root).config)) quiet();
+  if (samePlace(root, os.homedir()) || (!isGitRepo(root) && hasGit()) || !fs.existsSync(paths(root).config)) quiet();
 }
 
 const VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;

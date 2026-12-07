@@ -43,13 +43,20 @@ const OWN = ['hooks/hooks.json'];
 const walk = (dir) =>
   fs.readdirSync(path.join(plugin, dir), { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(path.posix.join(dir, e.name)) : [path.posix.join(dir, e.name)]));
 const extra = [];
+const links = [];
 for (const rel of walk('')) {
-  if (want.has(rel) || OWN.includes(rel) || path.basename(rel) === '.DS_Store') continue;
+  // a link reads here as the file it points to, and breaks once the plugin is installed without that file
+  if (fs.lstatSync(path.join(plugin, rel)).isSymbolicLink()) links.push(rel);
+  else if (want.has(rel) || OWN.includes(rel) || path.basename(rel) === '.DS_Store') continue;
   if (!rel.startsWith('cli/')) extra.push(rel);
   else {
     stale.push(`${rel} (not in v2)`);
     if (!check) fs.rmSync(path.join(plugin, rel), { force: true });
   }
+}
+if (links.length) {
+  console.error(`claude-plugin/ holds links, which break once the plugin is installed: ${links.join(', ')}. Remove them and run: node v2/scripts/build-plugin.mjs`);
+  process.exit(1);
 }
 if (extra.length) {
   console.error(`claude-plugin/ holds files that are not part of the plugin: ${extra.join(', ')}. Remove them.`);
