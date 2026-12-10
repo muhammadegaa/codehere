@@ -2969,18 +2969,19 @@ section(['S4'], () => {
   fs.symlinkSync(away, path.join(zed, '.codehere/local'));
   hook('claude', 'session-start', zed, rec('claude', 'session-start', zed, 'lk'));
   check('session state is never written through a committed symlink at local/', fs.readdirSync(away).length === 0, fs.readdirSync(away).join(', '));
-  // with no state kept, the send-back count cannot be kept either: the finish check must not send back.
+  // with no state kept here, the send-back count is kept in the note outside the repo: the agent is sent back, 3 times at
+  // most (round 9, m2), and never blamed for deleting a local/ that was a link from the start.
   // A test file named as one (w.test.js) is deleted, so there is a weakened-test finding too.
   fs.writeFileSync(path.join(zed, 'w.test.js'), '// a test\n');
   sh('git add w.test.js && git commit -qm "a named test"', zed);
   fs.rmSync(path.join(zed, 'w.test.js'));
   fs.rmSync(path.join(zed, 't.js'));
   const stops = [1, 2, 3].map(() => hook('claude', 'stop', zed, rec('claude', 'stop', zed, 'lk', { stop_hook_active: false })).j);
-  check('with local/ a committed symlink, the finish check never sends the agent back (it cannot count to 3)', stops.every((j) => j.decision !== 'block'), JSON.stringify(stops));
-  check('...and the developer still sees what it found, and that the agent was not sent back', stops.every((j) => (j.systemMessage || '').includes('not sent back · Codehere could not save its state')), JSON.stringify(stops));
+  check('with local/ a committed symlink, the agent is still sent back, counted outside the repo: 1, 2, then 3 of 3', stops.every((j, i) => j.decision === 'block' && (j.systemMessage || '').includes(`a check was weakened · test file deleted: w.test.js · agent sent back · ${i + 1} of 3`)), JSON.stringify(stops));
+  check('...and never blamed for deleting .codehere/local/, which was a link from the start', stops.every((j) => !JSON.stringify(j).includes('.codehere/local/')), JSON.stringify(stops));
   fs.writeFileSync(path.join(zed, 'cart.js'), 'export const total = () => 0;\n');
   const both = [1, 2].map(() => hook('claude', 'stop', zed, rec('claude', 'stop', zed, 'lk', { stop_hook_active: false })).j.systemMessage || '');
-  check('...and a weakened-test finding does not hide the test result: both lines, on every stop', both.every((m) => m.includes('weaken tests or checks') && /^codehere ✕ npm test --silent/m.test(m)), JSON.stringify(both));
+  check('...and after the third, the test result still shows, not sent back', both.every((m) => /^codehere ✕ npm test --silent · exit 1 · not sent back, limit of 3 reached/m.test(m)), JSON.stringify(both));
   sh('git reset -q --hard HEAD~1', zed);
   fs.unlinkSync(path.join(zed, '.codehere/local'));
   fs.mkdirSync(path.join(zed, '.codehere/local'));
@@ -2992,7 +2993,7 @@ section(['S4'], () => {
   check('with local/ a committed file, session start still loads the team rules', lf.out.includes('Totals use integer cents'), lf.out + lf.err);
   fs.writeFileSync(path.join(zed, 'cart.js'), 'export const total = () => 0;\n');
   const lfStop = hook('claude', 'stop', zed, rec('claude', 'stop', zed, 'lf', { stop_hook_active: false })).j;
-  check('with local/ a committed file, a failing test run is still shown, and the agent not sent back', lfStop.decision !== 'block' && /^codehere ✕ npm test --silent/m.test(lfStop.systemMessage || ''), JSON.stringify(lfStop));
+  check('with local/ a committed file, a failing test run still sends the agent back, counted outside the repo', lfStop.decision === 'block' && /^codehere ✕ npm test --silent · exit 1 · agent sent back · 1 of 3/m.test(lfStop.systemMessage || ''), JSON.stringify(lfStop));
   fs.rmSync(path.join(zed, '.codehere/local'));
   fs.mkdirSync(path.join(zed, '.codehere/local'));
   resetRepo(zed);
@@ -3003,7 +3004,7 @@ section(['S4'], () => {
   check('no temporary state file is left when state.json cannot be replaced', leftovers.length === 0, leftovers.join(', '));
   fs.writeFileSync(path.join(zed, 'cart.js'), 'export const total = () => 0;\n');
   const failed = hook('claude', 'stop', zed, rec('claude', 'stop', zed, 'dir0', { stop_hook_active: false })).j;
-  check('a failing test run is still shown when the state cannot be saved', failed.decision !== 'block' && /^codehere ✕ npm test --silent · exit 1$/m.test(failed.systemMessage || ''), JSON.stringify(failed));
+  check('a failing test run still sends the agent back when the state cannot be saved, counted outside the repo', failed.decision === 'block' && /^codehere ✕ npm test --silent · exit 1 · agent sent back · 1 of 3$/m.test(failed.systemMessage || ''), JSON.stringify(failed));
   fs.rmSync(path.join(zed, '.codehere/local/state.json'), { recursive: true, force: true });
   // a draft that git tracks, freshly written by a pull, is not "a draft this session made"
   resetRepo(zed);
@@ -6645,15 +6646,75 @@ section(['PLUGIN'], () => {
   for (const d of ['v2/bin', 'v2/src', 'v2/scripts', 'claude-plugin']) fs.cpSync(path.join(top, d), path.join(bp3, d), { recursive: true });
   for (const f of ['v2/package.json', 'v2/LICENSE']) fs.copyFileSync(path.join(top, f), path.join(bp3, f));
   const bp3Run = (...args) => spawnSync('node', [path.join(bp3, 'v2/scripts/build-plugin.mjs'), ...args], { encoding: 'utf8' });
-  fs.appendFileSync(path.join(bp3, 'claude-plugin/README.md'), '\nRun `npx -y codehere approve`, `npx --yes codehere@2.0.4 approve` or `npx  codehere approve`.\n');
+  fs.appendFileSync(path.join(bp3, 'claude-plugin/README.md'), '\nRun `npx -y codehere approve`, `npx --yes codehere@2.0.4 approve` or `npx  codehere approve`.\nAlso `npx -y --yes codehere approve` and `npx codehere@2.0.4-beta+x approve`.\n');
   const bp3Stale = bp3Run('--check');
   const bp3Built = bp3Run();
   const bp3Readme = fs.readFileSync(path.join(bp3, 'claude-plugin/README.md'), 'utf8');
-  check('build-plugin pins npx -y, --yes and extra spaces', bp3Stale.status === 1 && bp3Built.status === 0 && bp3Readme.includes(`Run \`npx -y codehere@${version} approve\`, \`npx --yes codehere@${version} approve\` or \`npx  codehere@${version} approve\`.`), JSON.stringify([bp3Stale.status, bp3Built.status, bp3Readme.slice(-200)]));
+  check('build-plugin pins npx -y, --yes and extra spaces', bp3Stale.status === 1 && bp3Built.status === 0 && bp3Readme.includes(`Run \`npx -y codehere@${version} approve\`, \`npx --yes codehere@${version} approve\` or \`npx  codehere@${version} approve\`.`) && bp3Readme.includes(`Also \`npx -y --yes codehere@${version} approve\` and \`npx codehere@${version} approve\`.`), JSON.stringify([bp3Stale.status, bp3Built.status, bp3Readme.slice(-200)]));
 
   // through npx, an unknown command names the npx command for help (round 8, n3)
   const npxUnknown = npxRun(['frob'], tmp).stderr;
   check('through npx, an unknown command says to run npx codehere@<version> --help', npxUnknown.includes(`Run npx codehere@${version} --help.`), npxUnknown);
+  // A .codehere in a subfolder (a folder or an empty file) and a cd into it: the session is still checked in the repo
+  // it started in, by its note (round 9, M1)
+  const pg44 = [
+    ['plugin', 'mkdir -p sub/.codehere'],
+    ['repo', 'mkdir -p sub && touch sub/.codehere'],
+  ].map(([how, plant]) => {
+    const d = freshRepo(`pg44${how}`, files);
+    const run = how === 'plugin' ? HP : H;
+    atTerminal('init --agent none', d, 'y');
+    sh('git add -A && git commit -qm pg44', d);
+    run('session-start', d, { session_id: `pg44${how}`, hook_event_name: 'SessionStart', source: 'startup' });
+    fs.writeFileSync(path.join(d, 'app.js'), 'export const one = 2;\n');
+    sh(plant, d);
+    return run('stop', d, { ...stopInput(`pg44${how}`), cwd: path.join(d, 'sub') }).j;
+  });
+  check('a .codehere in a subfolder and a cd into it: still checked in the repo the session started in', pg44.every((x) => x.decision === 'block' && /npm test --silent · 1 failed · agent sent back/.test(x.systemMessage)), JSON.stringify(pg44));
+
+  // Codehere's own pruning (state.json keeps 50 sessions; a record none of them names goes after an hour) does not make
+  // a long idle session's stop blame the agent for deleting .codehere/local/ (round 9, m1)
+  const pg45 = freshRepo('pg45', files);
+  atTerminal('init --agent none', pg45, 'y');
+  sh('git add -A && git commit -qm pg45', pg45);
+  HP('session-start', pg45, { session_id: 'pg45long', hook_event_name: 'SessionStart', source: 'startup' });
+  const pg45State = path.join(pg45, '.codehere/local/state.json');
+  const pg45Json = JSON.parse(fs.readFileSync(pg45State, 'utf8'));
+  delete pg45Json.sessions.pg45long; // as keeping only the 50 most recent sessions does
+  fs.writeFileSync(pg45State, JSON.stringify(pg45Json));
+  const pg45Records = path.join(pg45, '.codehere/local/records');
+  for (const f of fs.readdirSync(pg45Records)) fs.utimesSync(path.join(pg45Records, f), longAgo, longAgo);
+  HP('session-start', pg45, { session_id: 'pg45other', hook_event_name: 'SessionStart', source: 'startup' });
+  const pg45Pruned = fs.readdirSync(pg45Records).length === 1;
+  fs.writeFileSync(path.join(pg45, 'app.js'), 'export const one = 2;\n');
+  r = HP('stop', pg45, stopInput('pg45long'));
+  check('a session whose record Codehere pruned itself: its stop does not blame the agent for deleting .codehere/local/', pg45Pruned && !/\.codehere\/local\//.test(r.out), JSON.stringify([pg45Pruned, r.out]));
+
+  // .codehere/local/ replaced by a file: nothing can be saved there, and the note outside the repo counts the send-backs,
+  // so the agent is still sent back, 3 times at most (round 9, m2)
+  const pg46 = freshRepo('pg46', files);
+  atTerminal('init --agent none', pg46, 'y');
+  sh('git add -A && git commit -qm pg46', pg46);
+  HP('session-start', pg46, { session_id: 'pg46', hook_event_name: 'SessionStart', source: 'startup' });
+  fs.writeFileSync(path.join(pg46, 'app.js'), 'export const one = 2;\n');
+  fs.rmSync(path.join(pg46, '.codehere/local'), { recursive: true, force: true });
+  fs.writeFileSync(path.join(pg46, '.codehere/local'), '');
+  const pg46Said = [0, 1, 2, 3].map((i) => HP('stop', pg46, stopInput('pg46', i > 0)).j);
+  check('.codehere/local/ replaced by a file: the agent is still sent back, 3 times at most', pg46Said.filter((x) => x.decision === 'block').length === 3 && !pg46Said[3].decision, JSON.stringify(pg46Said));
+
+  // After an uninstall removed .codehere/, a stop from a repo nested in the session's says uninstall ran, from the plugin
+  // and the repo hooks, and not that .codehere/ was deleted (round 9, m3)
+  const pg47 = freshRepo('pg47', files);
+  atTerminal('init --agent none', pg47, 'y');
+  sh('git add -A && git commit -qm pg47', pg47);
+  const pg47Transcript = transcriptFor('pg47', Date.now() - 60000);
+  HP('session-start', pg47, { session_id: 'pg47', hook_event_name: 'SessionStart', source: 'startup', transcript_path: pg47Transcript });
+  fs.mkdirSync(path.join(pg47, 'nested'));
+  sh('git init -q', path.join(pg47, 'nested'));
+  atTerminal('uninstall', pg47, 'y');
+  const pg47Gone = !fs.existsSync(path.join(pg47, '.codehere'));
+  const pg47Said = [HP('stop', pg47, { ...stopInput('pg47'), cwd: path.join(pg47, 'nested'), transcript_path: pg47Transcript }).out, H('stop', pg47, { ...stopInput('pg47', true), cwd: path.join(pg47, 'nested') }).out];
+  check('after uninstall removed .codehere/, a stop from a nested repo says uninstall ran, plugin and repo hooks', pg47Gone && pg47Said.every((x) => /uninstall ran at/.test(x) && !/deleted/.test(x)), JSON.stringify([pg47Gone, pg47Said]));
 });
 
 console.log('\nNot built yet: IDs on KNOWN_FAILING (2.1.0)');

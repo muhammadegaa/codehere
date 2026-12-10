@@ -175,17 +175,37 @@ const readNote = (dir, sid) => {
   }
 };
 // It also keeps the count of send-backs, so deleting .codehere/local/ before each stop does not lift the cap of 3
-// (round 8, m2). A session start keeps the count a compaction or a resume carries.
-function noteSession(root, sid, blocks) {
+// (round 8, m2); `kept` when the session's start was saved in the repo, and `pruned` when Codehere itself removed its
+// record (round 9, m1 and m2). Fields are added to the note for the same repo; true when it was written.
+function noteSession(root, sid, fields = {}) {
   const file = sessionNote(root, sid);
-  if (!file) return;
+  if (!file) return false;
   const was = readNote(root, sid);
-  const n = blocks ?? (was.root === repoKey(root) ? was.blocks : 0);
   try {
     fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, JSON.stringify({ root: repoKey(root), ...(n ? { blocks: n } : {}) }) + '\n');
+    fs.writeFileSync(file, JSON.stringify({ ...(was.root === repoKey(root) ? was : {}), ...fields, root: repoKey(root) }) + '\n');
+  } catch {
+    return false;
+  }
+  if (!Object.keys(fields).length) pruneClaims(path.dirname(file), 30 * 864e5);
+  return true;
+}
+// Codehere removed this session's record itself: its stop must not take the loss for the agent deleting .codehere/local/
+// (round 9, m1). A record is named by the start of the same hash that names the note.
+function notePruned(root, name) {
+  const dir = path.dirname(sessionNote(root, 'x') || '.');
+  let names = [];
+  try {
+    names = sessionNote(root, 'x') ? fs.readdirSync(dir) : [];
   } catch {}
-  if (blocks === undefined) pruneClaims(path.dirname(file), 30 * 864e5);
+  for (const n of names) {
+    if (!n.startsWith(name)) continue;
+    try {
+      const at = path.join(dir, n);
+      const note = JSON.parse(fs.readFileSync(at, 'utf8'));
+      if (note.root === repoKey(root)) fs.writeFileSync(at, JSON.stringify({ ...note, pruned: true }) + '\n');
+    } catch {}
+  }
 }
 // The folder the session's note says it started in, when dir is that folder or one below it; else null
 function sessionRoot(dir, sid) {
@@ -224,11 +244,12 @@ export async function runHook(event, agent, via) {
   const stamped = 'timestamp' in input; // Copilot: each event stamped with the time, a transcript only at Stop
   const key = agent !== 'codex' && (transcript || stamped) ? claimKey(JSON.stringify(input), transcript, event === 'session-start' || stamped) : null;
   const start = input.cwd || process.env.CLAUDE_PROJECT_DIR || process.cwd();
-  let root = findRoot(start);
-  // A cd into a repo nested in the session's (a scaffolder's git init, a submodule) leaves the session in the repo it
-  // started in, by its note, while that repo still has .codehere/ (round 8, M2)
-  const began = !root && sessionRoot(start, input.sessionId || input.session_id || 'default');
-  if (began && findRoot(began) === began) root = began;
+  // The session is checked in the repo it started in, by its note, while that repo has .codehere/: a cd to a folder in
+  // it, inside a nested repo or below another .codehere (a package with its own setup, or one the agent made), does not
+  // move it (rounds 8 and 9, M2 and M1)
+  const sid = input.sessionId || input.session_id;
+  const began = sid ? sessionRoot(start, sid) : null;
+  const root = began && findRoot(began) === began ? began : findRoot(start);
   // Copilot also runs the hooks in .claude/settings.json, adding a `timestamp` Claude Code does
   // not send. When Copilot's own file runs Codehere for this event, these stay quiet so nothing
   // runs twice. Otherwise they are all Copilot has, and answer in its format.
@@ -240,7 +261,7 @@ export async function runHook(event, agent, via) {
   // Uninstall ran for this repo on this machine: its checks are removed. A session open when it ran still runs its
   // hooks; its end says so, once, and nothing else runs. The plugin, on in every session, says it only for a session
   // that began before the uninstall. A .codehere/ set up since, in a folder below, is checked (round 5, m2).
-  const removed = root ? removedAt(root, false) : removedAt(start);
+  const removed = root ? removedAt(root, false) : removedAt(began || start); // round 9, m3
   if (removed) {
     const claims = claimsAt(root, start);
     if (event === 'session-start' || event === 'stop') pruneClaims(claims);
@@ -250,7 +271,7 @@ export async function runHook(event, agent, via) {
   }
   if (!root) {
     // .codehere/ was deleted during a session that started with Codehere here: nothing is left to check against (round 7, M1)
-    const gone = event === 'stop' && sessionRoot(start, input.session_id || 'default');
+    const gone = event === 'stop' && Boolean(began);
     if (gone && !claimedElsewhere(claimsAt(null, start), key)) emitJson({ systemMessage: 'codehere ⊘ .codehere/ was deleted during this session · the finish check did not run' });
     quiet();
   }
@@ -376,7 +397,9 @@ function sessionStart(root, input, agent, oldHooks) {
     );
   }
 
-  writeState(root, state, [input.session_id || 'default'], fresh ? ['lastSession', 'pendingBrief'] : ['lastSession']);
+  const saved = writeState(root, state, [input.session_id || 'default'], fresh ? ['lastSession', 'pendingBrief'] : ['lastSession']);
+  // a start that could not be saved (local/ a committed link) is not one the agent could delete later (round 9, m2)
+  if (saved || s.record) noteSession(root, key, { kept: true });
   // Rules, briefs and help cards come from the repo: none of it may show the agent Codehere's tick.
   const text = noTick(out.join('\n'), '[tick]'); // "[tick]" keeps the meaning of a spec that asks for one
   // Copilot reads only JSON here; Claude Code and Codex take the plain text
@@ -696,7 +719,10 @@ function keepRecord(root, state, s, key) {
     for (const n of fs.readdirSync(dir)) {
       const at = path.join(dir, n);
       const st = fs.lstatSync(at, { throwIfNoEntry: false }); // another session's temporary file can go meanwhile
-      if (st && !named.has(n) && Date.now() - st.mtimeMs > 3600 * 1000) fs.rmSync(at, { force: true });
+      if (st && !named.has(n) && Date.now() - st.mtimeMs > 3600 * 1000) {
+        fs.rmSync(at, { force: true });
+        if (/^[0-9a-f]{16}\.json$/.test(n)) notePruned(root, n.slice(0, 16));
+      }
     }
   } catch {
     s.record = null;
@@ -1355,11 +1381,14 @@ function stop(root, input) {
   const sid = input.session_id || 'default';
   // The note outside the repo says this session started here, and its state.json entry and record are both gone
   // (records are never pruned): Codehere's own files were deleted, reported as a deleted config.json is (round 7, M1)
-  const stateGone = !state.sessions[sid] && !fs.existsSync(recordFile(root, { record: recordName(sid) })) && sessionRoot(root, sid) === repoKey(root);
+  // Not when the start was never saved here (round 9, m2), nor when Codehere pruned the record itself (round 9, m1)
+  const note = readNote(root, sid);
+  const ours = note.root === repoKey(root);
+  const stateGone = !state.sessions[sid] && !fs.existsSync(recordFile(root, { record: recordName(sid) })) && ours && note.kept === true && !note.pruned;
   const s = session(state, sid);
   // Its later stops still check a folder git no longer reads, as one whose start Codehere knows (round 8, M1)
   if (stateGone) s.stateLost = true;
-  if (sessionRoot(root, sid) === repoKey(root)) s.stopBlocks = Math.max(s.stopBlocks || 0, readNote(root, sid).blocks || 0);
+  if (ours) s.stopBlocks = Math.max(s.stopBlocks || 0, Number(note.blocks) || 0);
   const mayBlock = (s.stopBlocks || 0) < 3; // never trap the agent: after 3 blocks, only observe
   // Only this session is written from this copy; every other one is taken as it is on disk then, so sessions that
   // started or changed while this check ran (it can run the tests for minutes) are kept as they are (rounds 9 and 10).
@@ -1368,13 +1397,15 @@ function stop(root, input) {
   // The first line of each reason is kept: Copilot passes a send-back to the prompt hook as if the
   // person typed it, and the prompt hook must not take it as their answer to a draft.
   // A send-back that cannot be counted is not sent: without the count the 3-block cap would never
-  // stop the agent. The developer still gets what was found and why the agent was not sent back.
+  // stop the agent. The note outside the repo counts it when state.json cannot (local/ a file or a committed link:
+  // round 9, m2). The developer still gets what was found and why the agent was not sent back.
   // carryOn: a finding that comes before the test run goes in the report and the check goes on, so
   // the test result is not hidden behind it.
   const sendAgentBack = (reason, message, carryOn = false) => {
     s.lastSendBack = reason.split('\n')[0];
     // counted in the note only when it goes out (round 8, m2)
-    if (save()) noteSession(root, sid, s.stopBlocks), block(reason, message);
+    const saved = save();
+    if (noteSession(root, sid, { blocks: s.stopBlocks }) || saved) block(reason, message);
     const found = reason.split('\n').filter((l) => l.startsWith('- ')).map((l) => l.slice(2));
     const why = `codehere ✕ ${noTick([s.lastSendBack, ...found].join(' ')).slice(0, 160)} · not sent back · Codehere could not save its state in .codehere/local`;
     if (carryOn) return void lines.push(why);
