@@ -25,8 +25,9 @@ want.set('.claude-plugin/plugin.json', JSON.stringify({ ...manifest, version }, 
 // The README's setup commands run this version through npx, the version the hooks name too, so setup and the
 // hooks never differ. npm must have this version before the listing points people at it.
 const readme = fs.readFileSync(path.join(plugin, 'README.md'), 'utf8');
-// A version ends before a dot that ends the sentence, and the command before any punctuation (round 7, n1).
-want.set('README.md', readme.replace(/npx codehere(@[\w^~-]+(?:\.[\w^~-]+)*)?(?![\w@^~-])/g, `npx codehere@${version}`));
+// A version ends before a dot that ends the sentence, and the command before any punctuation (round 7, n1). npx's -y or
+// --yes, and extra spaces, are kept (round 8, n2).
+want.set('README.md', readme.replace(/npx((?:[ \t]+(?:-y|--yes))?[ \t]+)codehere(@[\w^~-]+(?:\.[\w^~-]+)*)?(?![\w@^~-])/g, `npx$1codehere@${version}`));
 
 // Every other file in the plugin folder would go out with it (a bin/ there is even put on Claude's PATH).
 const walk = (dir) =>

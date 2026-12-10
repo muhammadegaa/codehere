@@ -17,7 +17,7 @@ import { transcriptTokens } from './hooks.js';
 // Run through npx (the plugin's users), codehere is not on PATH: hints name the npx command at this version, and the
 // setup they name writes no hook file that calls codehere
 const viaNpx = /[\\/]_npx[\\/]/.test(process.argv[1] || '');
-const CLI = viaNpx ? `npx codehere@${JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version}` : 'codehere';
+export const CLI = viaNpx ? `npx codehere@${JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version}` : 'codehere';
 const INIT = viaNpx ? `${CLI} init --agent none` : 'codehere init';
 
 const HOOK_EVENTS = {
@@ -502,8 +502,10 @@ export async function uninstall() {
   } else {
     // Without its config.json, .codehere/ is team content only: the Codehere plugin stays off in this repo for every
     // teammate once this is committed (a plugin-only repo has no hook file whose removal would tell them)
-    // a config.json that is a link is removed as a link, never through it (round 7, n3)
-    if (ownPath(root, p.base)) fs.rmSync(p.config, { force: true });
+    // a config.json that is a link is removed as a link, never through it (round 7, n3); a folder is not removed (round 8, n1)
+    try {
+      if (ownPath(root, p.base)) fs.rmSync(p.config, { force: true });
+    } catch {}
     let gone = true;
     try {
       fs.lstatSync(p.config);

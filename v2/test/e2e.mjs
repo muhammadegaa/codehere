@@ -6569,6 +6569,91 @@ section(['PLUGIN'], () => {
   fs.symlinkSync(precious, path.join(bp2, 'claude-plugin/cli/src/hooks.js'));
   const bp2Link = bp2Run();
   check('build-plugin refuses a linked plugin file before writing anything through it', bp2Link.status === 1 && bp2Link.stderr.includes('cli/src/hooks.js') && fs.readFileSync(precious, 'utf8') === 'precious\n', JSON.stringify([bp2Link.status, bp2Link.stderr, fs.readFileSync(precious, 'utf8').slice(0, 40)]));
+
+  // The agent deletes .codehere/local/ and makes git stop reading the folder as a repo (core.bare, a moved .git): the
+  // plugin and the repo hooks still send it back, and the next stop still runs the tests (round 8, M1)
+  const pg39 = [
+    ['plugin', 'git config core.bare true'],
+    ['repo', 'mv .git ../pg39repo-git'],
+  ].map(([how, unread]) => {
+    const d = freshRepo(`pg39${how}`, files);
+    const run = how === 'plugin' ? HP : H;
+    atTerminal('init --agent none', d, 'y');
+    sh('git add -A && git commit -qm pg39', d);
+    run('session-start', d, { session_id: `pg39${how}`, hook_event_name: 'SessionStart', source: 'startup' });
+    fs.writeFileSync(path.join(d, 'app.js'), 'export const one = 2;\n');
+    fs.rmSync(path.join(d, '.codehere/local'), { recursive: true, force: true });
+    sh(unread, d);
+    return [run('stop', d, stopInput(`pg39${how}`)).j, run('stop', d, stopInput(`pg39${how}`, true)).j];
+  });
+  check('the agent deletes .codehere/local/ and git stops reading the repo: sent back for it, and the next stop runs the tests', pg39.every(([a, b]) => a.decision === 'block' && /- \.codehere\/local\//.test(a.reason) && /npm test --silent · 1 failed · agent sent back · 2 of 3/.test(b.systemMessage || '')), JSON.stringify(pg39));
+
+  // The agent moves into a repo nested in this one (a scaffolder's git init, a submodule): the session is still
+  // checked in the repo it started in, and nothing says .codehere/ was deleted (round 8, M2)
+  const pg40 = ['plugin', 'repo'].map((how) => {
+    const d = freshRepo(`pg40${how}`, files);
+    const run = how === 'plugin' ? HP : H;
+    atTerminal('init --agent none', d, 'y');
+    sh('git add -A && git commit -qm pg40', d);
+    run('session-start', d, { session_id: `pg40${how}`, hook_event_name: 'SessionStart', source: 'startup' });
+    fs.writeFileSync(path.join(d, 'app.js'), 'export const one = 2;\n');
+    fs.mkdirSync(path.join(d, 'web'));
+    sh('git init -q', path.join(d, 'web'));
+    return run('stop', d, { ...stopInput(`pg40${how}`), cwd: path.join(d, 'web') }).j;
+  });
+  check('a stop from a repo nested in the one the session started in: still checked there, with no false "deleted" line', pg40.every((x) => x.decision === 'block' && /npm test --silent · 1 failed · agent sent back · 1 of 3/.test(x.systemMessage) && !/deleted/.test(x.systemMessage)), JSON.stringify(pg40));
+
+  // A compaction or a resume of a session that began before the repo was set up does not let it in: its stop would
+  // take the person's own earlier edits for the agent's (round 8, m1)
+  const pg41 = ['compact', 'resume'].map((source) => {
+    const d = freshRepo(`pg41${source}`, files);
+    const sid = `pg41${source}`;
+    const said = [HP('session-start', d, { session_id: sid, hook_event_name: 'SessionStart', source: 'startup' }).out];
+    fs.writeFileSync(path.join(d, 'test/one.test.js'), files['test/one.test.js'].replace("test('one'", "test.skip('one'"));
+    atTerminal('init --agent none', d, 'y');
+    said.push(HP('stop', d, stopInput(sid)).out);
+    said.push(HP('session-start', d, { session_id: sid, hook_event_name: 'SessionStart', source }).out);
+    said.push(HP('stop', d, stopInput(sid)).out);
+    return said;
+  });
+  check('plugin, a compaction or a resume of a session that began before setup: still unchecked, its start and stop quiet', pg41.every((said) => said.every((x) => x === '')), JSON.stringify(pg41));
+
+  // Deleting .codehere/local/ before every stop does not lift the cap of 3 send-backs (round 8, m2)
+  const pg42 = freshRepo('pg42', files);
+  atTerminal('init --agent none', pg42, 'y');
+  sh('git add -A && git commit -qm pg42', pg42);
+  HP('session-start', pg42, { session_id: 'pg42', hook_event_name: 'SessionStart', source: 'startup' });
+  fs.writeFileSync(path.join(pg42, 'app.js'), 'export const one = 2;\n');
+  const pg42Said = [0, 1, 2, 3, 4].map((i) => {
+    fs.rmSync(path.join(pg42, '.codehere/local'), { recursive: true, force: true });
+    fs.rmSync(path.join(pg42, '.codehere/config.json'), { force: true });
+    return HP('stop', pg42, stopInput('pg42', i > 0)).j;
+  });
+  check('deleting .codehere/local/ before each stop: the agent is sent back at most 3 times', pg42Said.filter((x) => x.decision === 'block').length === 3 && !pg42Said[3].decision && !pg42Said[4].decision, JSON.stringify(pg42Said));
+
+  // uninstall where .codehere/config.json is a folder says it could not remove it, instead of failing (round 8, n1)
+  const pg43 = freshRepo('pg43', files);
+  atTerminal('init --agent none', pg43, 'y');
+  fs.appendFileSync(path.join(pg43, '.codehere/rules.md'), '- pg43 rule\n');
+  fs.rmSync(path.join(pg43, '.codehere/config.json'));
+  fs.mkdirSync(path.join(pg43, '.codehere/config.json'));
+  r = atTerminal('uninstall', pg43, 'y');
+  check('uninstall with a folder named config.json: says it could not remove it, exits 0', r.code === 0 && /Could not remove \.codehere\/config\.json/.test(r.out) && !/EISDIR/.test(r.out), r.out);
+
+  // build-plugin pins `npx -y codehere`, `npx --yes codehere@<old>` and extra spaces too (round 8, n2)
+  const bp3 = path.join(tmp, 'build-plugin-copy-3');
+  for (const d of ['v2/bin', 'v2/src', 'v2/scripts', 'claude-plugin']) fs.cpSync(path.join(top, d), path.join(bp3, d), { recursive: true });
+  for (const f of ['v2/package.json', 'v2/LICENSE']) fs.copyFileSync(path.join(top, f), path.join(bp3, f));
+  const bp3Run = (...args) => spawnSync('node', [path.join(bp3, 'v2/scripts/build-plugin.mjs'), ...args], { encoding: 'utf8' });
+  fs.appendFileSync(path.join(bp3, 'claude-plugin/README.md'), '\nRun `npx -y codehere approve`, `npx --yes codehere@2.0.4 approve` or `npx  codehere approve`.\n');
+  const bp3Stale = bp3Run('--check');
+  const bp3Built = bp3Run();
+  const bp3Readme = fs.readFileSync(path.join(bp3, 'claude-plugin/README.md'), 'utf8');
+  check('build-plugin pins npx -y, --yes and extra spaces', bp3Stale.status === 1 && bp3Built.status === 0 && bp3Readme.includes(`Run \`npx -y codehere@${version} approve\`, \`npx --yes codehere@${version} approve\` or \`npx  codehere@${version} approve\`.`), JSON.stringify([bp3Stale.status, bp3Built.status, bp3Readme.slice(-200)]));
+
+  // through npx, an unknown command names the npx command for help (round 8, n3)
+  const npxUnknown = npxRun(['frob'], tmp).stderr;
+  check('through npx, an unknown command says to run npx codehere@<version> --help', npxUnknown.includes(`Run npx codehere@${version} --help.`), npxUnknown);
 });
 
 console.log('\nNot built yet: IDs on KNOWN_FAILING (2.1.0)');

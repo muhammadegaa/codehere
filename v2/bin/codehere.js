@@ -100,7 +100,7 @@ const run = async () => {
       if (!command || command === '-h') return console.log(USAGE);
       // stderr only: a hook's stdout can land in the agent's context (e.g. a codehere 1.x
       // user-level hook such as `codehere scan-tool`). Exit 0 when a hook called us.
-      console.error(`Unknown command "${command}". Run codehere --help.`);
+      console.error(`Unknown command "${command}". Run ${cmd.CLI} --help.`);
       if (process.stdin.isTTY) process.exitCode = 1;
   }
 };

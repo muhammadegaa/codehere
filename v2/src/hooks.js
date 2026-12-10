@@ -167,24 +167,32 @@ const sessionNote = (dir, sid) => {
   const home = codehereHome(dir);
   return home && path.join(home, 'sessions', crypto.createHash('sha256').update(String(sid)).digest('hex').slice(0, 32));
 };
-function noteSession(root, sid) {
+const readNote = (dir, sid) => {
+  try {
+    return JSON.parse(fs.readFileSync(sessionNote(dir, sid), 'utf8')) || {};
+  } catch {
+    return {};
+  }
+};
+// It also keeps the count of send-backs, so deleting .codehere/local/ before each stop does not lift the cap of 3
+// (round 8, m2). A session start keeps the count a compaction or a resume carries.
+function noteSession(root, sid, blocks) {
   const file = sessionNote(root, sid);
   if (!file) return;
+  const was = readNote(root, sid);
+  const n = blocks ?? (was.root === repoKey(root) ? was.blocks : 0);
   try {
     fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, JSON.stringify({ root: repoKey(root) }) + '\n');
+    fs.writeFileSync(file, JSON.stringify({ root: repoKey(root), ...(n ? { blocks: n } : {}) }) + '\n');
   } catch {}
-  pruneClaims(path.dirname(file), 30 * 864e5);
+  if (blocks === undefined) pruneClaims(path.dirname(file), 30 * 864e5);
 }
 // The folder the session's note says it started in, when dir is that folder or one below it; else null
 function sessionRoot(dir, sid) {
-  try {
-    const at = JSON.parse(fs.readFileSync(sessionNote(dir, sid), 'utf8')).root;
-    const rel = path.relative(at, repoKey(dir));
-    return typeof at === 'string' && !rel.startsWith('..') && !path.isAbsolute(rel) ? at : null;
-  } catch {
-    return null;
-  }
+  const at = readNote(dir, sid).root;
+  if (typeof at !== 'string') return null;
+  const rel = path.relative(at, repoKey(dir));
+  return !rel.startsWith('..') && !path.isAbsolute(rel) ? at : null;
 }
 
 // The Claude Code plugin runs these hooks in every folder. A session that already has Codehere state started where
@@ -194,12 +202,14 @@ function sessionRoot(dir, sid) {
 // (uninstall removes it when it keeps the team's rules, so committing that turns the plugin off for teammates' new
 // sessions). Without git it cannot tell a repo from a folder, and runs, so the stop says the check did not run
 // (round 6, m1). Only a session start lets a session in: one that began before the repo was set up has no start to
-// compare with, and its stop would take the person's own earlier edits for the agent's (round 7, m1).
+// compare with, and its stop would take the person's own earlier edits for the agent's (round 7, m1). A compaction or
+// a resume fires session start too, for a session that may have begun before setup (round 8, m1).
 function pluginGate(root, input, event) {
   const sid = input.session_id || 'default';
   // state.json, the record kept from the session's start (round 5, M1), or the note outside the repo (round 7, M1)
   if (readState(root).sessions[sid] || fs.existsSync(recordFile(root, { record: recordName(sid) })) || sessionRoot(root, sid) === repoKey(root)) return;
-  if (event !== 'session-start' || samePlace(root, os.homedir()) || (!isGitRepo(root) && hasGit()) || !fs.existsSync(paths(root).config)) quiet();
+  const begins = !input.source || ['startup', 'clear', 'new'].includes(input.source);
+  if (event !== 'session-start' || !begins || samePlace(root, os.homedir()) || (!isGitRepo(root) && hasGit()) || !fs.existsSync(paths(root).config)) quiet();
 }
 
 const VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
@@ -214,7 +224,11 @@ export async function runHook(event, agent, via) {
   const stamped = 'timestamp' in input; // Copilot: each event stamped with the time, a transcript only at Stop
   const key = agent !== 'codex' && (transcript || stamped) ? claimKey(JSON.stringify(input), transcript, event === 'session-start' || stamped) : null;
   const start = input.cwd || process.env.CLAUDE_PROJECT_DIR || process.cwd();
-  const root = findRoot(start);
+  let root = findRoot(start);
+  // A cd into a repo nested in the session's (a scaffolder's git init, a submodule) leaves the session in the repo it
+  // started in, by its note, while that repo still has .codehere/ (round 8, M2)
+  const began = !root && sessionRoot(start, input.sessionId || input.session_id || 'default');
+  if (began && findRoot(began) === began) root = began;
   // Copilot also runs the hooks in .claude/settings.json, adding a `timestamp` Claude Code does
   // not send. When Copilot's own file runs Codehere for this event, these stay quiet so nothing
   // runs twice. Otherwise they are all Copilot has, and answer in its format.
@@ -1343,6 +1357,9 @@ function stop(root, input) {
   // (records are never pruned): Codehere's own files were deleted, reported as a deleted config.json is (round 7, M1)
   const stateGone = !state.sessions[sid] && !fs.existsSync(recordFile(root, { record: recordName(sid) })) && sessionRoot(root, sid) === repoKey(root);
   const s = session(state, sid);
+  // Its later stops still check a folder git no longer reads, as one whose start Codehere knows (round 8, M1)
+  if (stateGone) s.stateLost = true;
+  if (sessionRoot(root, sid) === repoKey(root)) s.stopBlocks = Math.max(s.stopBlocks || 0, readNote(root, sid).blocks || 0);
   const mayBlock = (s.stopBlocks || 0) < 3; // never trap the agent: after 3 blocks, only observe
   // Only this session is written from this copy; every other one is taken as it is on disk then, so sessions that
   // started or changed while this check ran (it can run the tests for minutes) are kept as they are (rounds 9 and 10).
@@ -1356,7 +1373,8 @@ function stop(root, input) {
   // the test result is not hidden behind it.
   const sendAgentBack = (reason, message, carryOn = false) => {
     s.lastSendBack = reason.split('\n')[0];
-    if (save()) block(reason, message);
+    // counted in the note only when it goes out (round 8, m2)
+    if (save()) noteSession(root, sid, s.stopBlocks), block(reason, message);
     const found = reason.split('\n').filter((l) => l.startsWith('- ')).map((l) => l.slice(2));
     const why = `codehere ✕ ${noTick([s.lastSendBack, ...found].join(' ')).slice(0, 160)} · not sent back · Codehere could not save its state in .codehere/local`;
     if (carryOn) return void lines.push(why);
@@ -1376,7 +1394,7 @@ function stop(root, input) {
   // A session with no start Codehere knows (no start commit, no snapshot, no record) cannot be told to have changed
   // nothing: it is checked, and says there is no record, instead of staying silent (round 10).
   const known = Boolean(commitId(s.startHead) || s.baseline || s.record);
-  if (!isGitRepo(root) && !known) quiet();
+  if (!isGitRepo(root) && !known && !s.stateLost) quiet();
   const base = commitId(s.startHead) || 'HEAD';
   const listed = changedThisSession(root, s);
   const blind = listed == null; // git could not list the changes: never read that as "nothing changed"
