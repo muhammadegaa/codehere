@@ -289,7 +289,7 @@ function realish(p) {
   }
 }
 
-function repoKey(root) {
+export function repoKey(root) {
   return realish(path.resolve(root));
 }
 

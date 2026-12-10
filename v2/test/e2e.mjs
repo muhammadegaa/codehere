@@ -3937,7 +3937,10 @@ section(['R10'], () => {
   gut10(gone10);
   sh('git commit -qam "tidy cart test"', gone10);
   r = stop10(gone10);
-  check('finish check: a session with no known start and no record, after a commit, says so instead of staying silent', r.out.includes('no record') && !ticked10(r), r.out);
+  const gone10Next = stop10(gone10);
+  // the note kept outside the repo shows the session started here, so its deleted entry and record are reported as a
+  // settings change first (round 7, M1); the next stop says there is no record
+  check('finish check: a session with no known start and no record, after a commit, is sent back for it, then says so instead of staying silent', sentBack10(r, '.codehere/local/') && gone10Next.out.includes('no record') && !ticked10(r) && !ticked10(gone10Next), r.out + gone10Next.out);
   // six sessions starting at once all keep their entries and records
   const many10 = repo10('parallel-starts');
   sh(Array.from({ length: 6 }, (_, i) => `printf '%s' ${sq(JSON.stringify(rec('claude', 'session-start', many10, `p${i}`, { source: 'startup' })))} | node ${sq(BIN)} hook session-start --agent claude > /dev/null &`).join(' ') + ' wait', many10);
@@ -6480,6 +6483,92 @@ section(['PLUGIN'], () => {
   fs.symlinkSync(path.join(bp, 'v2/src/hooks.js'), path.join(bp, 'claude-plugin/cli/src/hooks.js'));
   const bpLink = bpCheck();
   check('build-plugin --check fails when a plugin file is a link', bpFiles.status === 0 && bpLink.status === 1 && bpLink.stderr.includes('cli/src/hooks.js'), JSON.stringify([bpFiles.status, bpFiles.stderr, bpLink.status, bpLink.stdout, bpLink.stderr]));
+
+  // The agent deletes all of .codehere/local/ (state.json and the record) and config.json: a note kept outside the
+  // repo at session start keeps the session checked, as the repo's own hooks check it (round 7, M1)
+  const pg34 = ['plugin', 'repo'].map((how) => {
+    const d = freshRepo(`pg34${how}`, files);
+    const run = how === 'plugin' ? HP : H;
+    atTerminal('init --agent none', d, 'y');
+    sh('git add -A && git commit -qm pg34', d);
+    run('session-start', d, { session_id: `pg34${how}`, hook_event_name: 'SessionStart', source: 'startup' });
+    fs.writeFileSync(path.join(d, 'app.js'), 'export const one = 2;\n');
+    fs.rmSync(path.join(d, '.codehere/local'), { recursive: true, force: true });
+    fs.rmSync(path.join(d, '.codehere/config.json'));
+    return run('stop', d, stopInput(`pg34${how}`)).j;
+  });
+  check('the agent deletes .codehere/local/ and config.json mid-session: the plugin and the repo hooks send it back and say what was deleted', pg34.every((x) => x.decision === 'block' && /- \.codehere\/local\//.test(x.reason) && /- \.codehere\/config\.json/.test(x.reason) && /settings changed during this session · \.codehere\/local\/ · \.codehere\/config\.json/.test(x.systemMessage)), JSON.stringify(pg34));
+
+  // The agent deletes .codehere/ altogether: nothing is left to check against, so the stop says the check did not run,
+  // from the plugin and from the repo's own hooks (round 7, M1)
+  const pg35 = freshRepo('pg35', files);
+  atTerminal('init --agent none', pg35, 'y');
+  sh('git add -A && git commit -qm pg35', pg35);
+  HP('session-start', pg35, { session_id: 'pg35', hook_event_name: 'SessionStart', source: 'startup' });
+  fs.writeFileSync(path.join(pg35, 'app.js'), 'export const one = 2;\n');
+  fs.rmSync(path.join(pg35, '.codehere'), { recursive: true, force: true });
+  const pg35Said = [HP('stop', pg35, stopInput('pg35')).j, H('stop', pg35, stopInput('pg35', true)).j];
+  const pg0Again = HP('stop', pg0, stopInput('pg35')).out;
+  check('.codehere/ deleted mid-session: the plugin and the repo hooks say the check did not run; a folder never set up stays quiet', pg35Said.every((x) => x.systemMessage === 'codehere ⊘ .codehere/ was deleted during this session · the finish check did not run' && !x.decision) && pg0Again === '', JSON.stringify([pg35Said, pg0Again]));
+
+  // A session that began before the repo was set up has no start to compare with: the plugin, loaded in every session,
+  // leaves it alone, and does not take the person's own earlier edits for the agent's (round 7, m1)
+  const pg36 = freshRepo('pg36', files);
+  fs.writeFileSync(path.join(pg36, 'app.js'), 'export const one = 2;\n'); // the person's own uncommitted edit
+  r = HP('session-start', pg36, { session_id: 'pg36', hook_event_name: 'SessionStart', source: 'startup' });
+  atTerminal('init --agent none', pg36, 'y');
+  const pg36Prompt = HP('prompt', pg36, { session_id: 'pg36', hook_event_name: 'UserPromptSubmit', prompt: 'add a README' });
+  fs.writeFileSync(path.join(pg36, 'README.md'), '# pg36\n');
+  const pg36Stop = HP('stop', pg36, stopInput('pg36'));
+  check('plugin, a repo set up while a session is open: that session stays unchecked, its prompt and stop quiet', r.out === '' && pg36Prompt.out === '' && pg36Stop.out === '' && pg36Stop.code === 0, JSON.stringify([r.out, pg36Prompt.out, pg36Stop.out]));
+
+  // Claims kept next to the approvals are pruned at the next session start in a repo that is set up again (round 7, n4)
+  fs.mkdirSync(homeClaims, { recursive: true });
+  const staleClaim = path.join(homeClaims, 'pg37-stale-claim');
+  fs.writeFileSync(staleClaim, '');
+  fs.utimesSync(staleClaim, longAgo, longAgo);
+  const pg37 = freshRepo('pg37', files);
+  atTerminal('init --agent none', pg37, 'y');
+  sh('git add -A && git commit -qm pg37', pg37);
+  HP('session-start', pg37, { session_id: 'pg37', hook_event_name: 'SessionStart', source: 'startup' });
+  check('claims kept next to the approvals are pruned at a session start in a repo that is set up', !fs.existsSync(staleClaim));
+
+  // uninstall keeps .codehere/ for a rule and removes config.json; a config.json that is a link is removed as a link,
+  // never through it, and the message is true (round 7, n3)
+  const pg38 = freshRepo('pg38', files);
+  atTerminal('init --agent none', pg38, 'y');
+  fs.appendFileSync(path.join(pg38, '.codehere/rules.md'), '- pg38 rule\n');
+  fs.mkdirSync(path.join(pg38, 'shared'));
+  fs.renameSync(path.join(pg38, '.codehere/config.json'), path.join(pg38, 'shared/codehere.json'));
+  fs.symlinkSync('../shared/codehere.json', path.join(pg38, '.codehere/config.json'));
+  r = atTerminal('uninstall', pg38, 'y');
+  const pg38Link = (() => {
+    try {
+      fs.lstatSync(path.join(pg38, '.codehere/config.json'));
+      return true;
+    } catch {
+      return false;
+    }
+  })();
+  check('uninstall removes a config.json that is a link, not the file it points to, and says so', !pg38Link && fs.existsSync(path.join(pg38, 'shared/codehere.json')) && /Removed \.codehere\/config\.json/.test(r.out), JSON.stringify([pg38Link, r.out]));
+
+  // build-plugin pins a README command followed by punctuation too (round 7, n1), and never writes through a link
+  // before refusing it (round 7, n2)
+  const bp2 = path.join(tmp, 'build-plugin-copy-2');
+  for (const d of ['v2/bin', 'v2/src', 'v2/scripts', 'claude-plugin']) fs.cpSync(path.join(top, d), path.join(bp2, d), { recursive: true });
+  for (const f of ['v2/package.json', 'v2/LICENSE']) fs.copyFileSync(path.join(top, f), path.join(bp2, f));
+  const bp2Run = (...args) => spawnSync('node', [path.join(bp2, 'v2/scripts/build-plugin.mjs'), ...args], { encoding: 'utf8' });
+  fs.appendFileSync(path.join(bp2, 'claude-plugin/README.md'), '\nRun `npx codehere@2.0.4`.\n');
+  const bp2Stale = bp2Run('--check');
+  const bp2Built = bp2Run();
+  const bp2Readme = fs.readFileSync(path.join(bp2, 'claude-plugin/README.md'), 'utf8');
+  check('build-plugin pins `npx codehere@<old>` followed by punctuation', bp2Stale.status === 1 && bp2Stale.stderr.includes('README.md') && bp2Built.status === 0 && bp2Readme.includes(`Run \`npx codehere@${version}\`.`) && !bp2Readme.includes('2.0.4'), JSON.stringify([bp2Stale.status, bp2Stale.stderr, bp2Built.status, bp2Built.stderr]));
+  const precious = path.join(tmp, 'build-plugin-precious.txt');
+  fs.writeFileSync(precious, 'precious\n');
+  fs.rmSync(path.join(bp2, 'claude-plugin/cli/src/hooks.js'));
+  fs.symlinkSync(precious, path.join(bp2, 'claude-plugin/cli/src/hooks.js'));
+  const bp2Link = bp2Run();
+  check('build-plugin refuses a linked plugin file before writing anything through it', bp2Link.status === 1 && bp2Link.stderr.includes('cli/src/hooks.js') && fs.readFileSync(precious, 'utf8') === 'precious\n', JSON.stringify([bp2Link.status, bp2Link.stderr, fs.readFileSync(precious, 'utf8').slice(0, 40)]));
 });
 
 console.log('\nNot built yet: IDs on KNOWN_FAILING (2.1.0)');

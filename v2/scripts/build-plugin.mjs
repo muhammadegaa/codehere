@@ -25,7 +25,20 @@ want.set('.claude-plugin/plugin.json', JSON.stringify({ ...manifest, version }, 
 // The README's setup commands run this version through npx, the version the hooks name too, so setup and the
 // hooks never differ. npm must have this version before the listing points people at it.
 const readme = fs.readFileSync(path.join(plugin, 'README.md'), 'utf8');
-want.set('README.md', readme.replace(/npx codehere(@[\w.^~-]+)?(?=\s)/g, `npx codehere@${version}`));
+// A version ends before a dot that ends the sentence, and the command before any punctuation (round 7, n1).
+want.set('README.md', readme.replace(/npx codehere(@[\w^~-]+(?:\.[\w^~-]+)*)?(?![\w@^~-])/g, `npx codehere@${version}`));
+
+// Every other file in the plugin folder would go out with it (a bin/ there is even put on Claude's PATH).
+const walk = (dir) =>
+  fs.readdirSync(path.join(plugin, dir), { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(path.posix.join(dir, e.name)) : [path.posix.join(dir, e.name)]));
+const found = walk('');
+// A link reads here as the file it points to, breaks once the plugin is installed without that file, and a build
+// would write through it: refused before anything is written (rounds 6 and 7).
+const links = found.filter((rel) => fs.lstatSync(path.join(plugin, rel)).isSymbolicLink());
+if (links.length) {
+  console.error(`claude-plugin/ holds links, which break once the plugin is installed: ${links.join(', ')}. Remove them and run: node v2/scripts/build-plugin.mjs`);
+  process.exit(1);
+}
 
 const stale = [];
 for (const [rel, text] of want) {
@@ -37,26 +50,16 @@ for (const [rel, text] of want) {
     fs.writeFileSync(file, text);
   }
 }
-// Every other file in the plugin folder would go out with it (a bin/ there is even put on Claude's PATH). One under cli/
-// is left from an older v2 and is removed; any other is reported.
+// A file under cli/ that v2 no longer has is left from an older v2 and is removed; any other is reported.
 const OWN = ['hooks/hooks.json'];
-const walk = (dir) =>
-  fs.readdirSync(path.join(plugin, dir), { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(path.posix.join(dir, e.name)) : [path.posix.join(dir, e.name)]));
 const extra = [];
-const links = [];
-for (const rel of walk('')) {
-  // a link reads here as the file it points to, and breaks once the plugin is installed without that file
-  if (fs.lstatSync(path.join(plugin, rel)).isSymbolicLink()) links.push(rel);
-  else if (want.has(rel) || OWN.includes(rel) || path.basename(rel) === '.DS_Store') continue;
+for (const rel of found) {
+  if (want.has(rel) || OWN.includes(rel) || path.basename(rel) === '.DS_Store') continue;
   if (!rel.startsWith('cli/')) extra.push(rel);
   else {
     stale.push(`${rel} (not in v2)`);
     if (!check) fs.rmSync(path.join(plugin, rel), { force: true });
   }
-}
-if (links.length) {
-  console.error(`claude-plugin/ holds links, which break once the plugin is installed: ${links.join(', ')}. Remove them and run: node v2/scripts/build-plugin.mjs`);
-  process.exit(1);
 }
 if (extra.length) {
   console.error(`claude-plugin/ holds files that are not part of the plugin: ${extra.join(', ')}. Remove them.`);

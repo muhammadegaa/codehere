@@ -9,7 +9,7 @@ import { spawnSync } from 'node:child_process';
 import {
   findRoot, paths, readConfig, readState, writeState, session, readRules, renderDoc,
   listDocs, git, gitRead, gitPaths, isGitRepo, hasGit, me, isApproved, readApprovals, printable, commitId, statusFiles, gitHashes, noTick,
-  removedAt, codehereHome, expireDrafts, draftFile, saveRecord, readPlain, readOwn, writePlain, ownPath, teamSnapshot, teamMark, keepSaved, isMap,
+  removedAt, codehereHome, repoKey, expireDrafts, draftFile, saveRecord, readPlain, readOwn, writePlain, ownPath, teamSnapshot, teamMark, keepSaved, isMap,
 } from './brain.js';
 import {
   responseText, signature, errorLines, similarity, tamperEvents, failingTest, lowInfoPrompt, vagueFeature, testCounts, redact, plainYes, isTestFile, isCheckFile, isTestCode, isCiFile, ciFileIn,
@@ -148,15 +148,42 @@ function claimedElsewhere(dir, key) {
   } catch {}
   return false;
 }
-function pruneClaims(dir) {
+function pruneClaims(dir, age = 3600000) {
   let names = [];
   try {
     names = dir ? fs.readdirSync(dir) : [];
   } catch {}
   for (const f of names) {
     try {
-      if (Date.now() - fs.lstatSync(path.join(dir, f)).mtimeMs > 3600000) fs.rmSync(path.join(dir, f), { force: true });
+      if (Date.now() - fs.lstatSync(path.join(dir, f)).mtimeMs > age) fs.rmSync(path.join(dir, f), { force: true });
     } catch {}
+  }
+}
+
+// A note next to the approvals, outside the repo, that a session started with Codehere in this repo. The agent can
+// delete all of .codehere/, its state and record included, but not this: the plugin keeps the session checked, and a
+// stop with .codehere/ gone says the check did not run (round 7, M1). Kept 30 days, for a session resumed later.
+const sessionNote = (dir, sid) => {
+  const home = codehereHome(dir);
+  return home && path.join(home, 'sessions', crypto.createHash('sha256').update(String(sid)).digest('hex').slice(0, 32));
+};
+function noteSession(root, sid) {
+  const file = sessionNote(root, sid);
+  if (!file) return;
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify({ root: repoKey(root) }) + '\n');
+  } catch {}
+  pruneClaims(path.dirname(file), 30 * 864e5);
+}
+// The folder the session's note says it started in, when dir is that folder or one below it; else null
+function sessionRoot(dir, sid) {
+  try {
+    const at = JSON.parse(fs.readFileSync(sessionNote(dir, sid), 'utf8')).root;
+    const rel = path.relative(at, repoKey(dir));
+    return typeof at === 'string' && !rel.startsWith('..') && !path.isAbsolute(rel) ? at : null;
+  } catch {
+    return null;
   }
 }
 
@@ -166,12 +193,13 @@ function pruneClaims(dir) {
 // Codehere: one in the home folder or outside a git repo (Codehere 1.x kept ~/.codehere), or no .codehere/config.json
 // (uninstall removes it when it keeps the team's rules, so committing that turns the plugin off for teammates' new
 // sessions). Without git it cannot tell a repo from a folder, and runs, so the stop says the check did not run
-// (round 6, m1).
-function pluginGate(root, input) {
+// (round 6, m1). Only a session start lets a session in: one that began before the repo was set up has no start to
+// compare with, and its stop would take the person's own earlier edits for the agent's (round 7, m1).
+function pluginGate(root, input, event) {
   const sid = input.session_id || 'default';
-  // state.json, or the record kept from the session's start when state.json lost it, as at the stop (round 5, M1)
-  if (readState(root).sessions[sid] || fs.existsSync(recordFile(root, { record: recordName(sid) }))) return;
-  if (samePlace(root, os.homedir()) || (!isGitRepo(root) && hasGit()) || !fs.existsSync(paths(root).config)) quiet();
+  // state.json, the record kept from the session's start (round 5, M1), or the note outside the repo (round 7, M1)
+  if (readState(root).sessions[sid] || fs.existsSync(recordFile(root, { record: recordName(sid) })) || sessionRoot(root, sid) === repoKey(root)) return;
+  if (event !== 'session-start' || samePlace(root, os.homedir()) || (!isGitRepo(root) && hasGit()) || !fs.existsSync(paths(root).config)) quiet();
 }
 
 const VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
@@ -206,14 +234,20 @@ export async function runHook(event, agent, via) {
     if (report && !claimedElsewhere(claims, key)) emitJson({ systemMessage: removedLine(removed) });
     quiet();
   }
-  if (!root) quiet();
+  if (!root) {
+    // .codehere/ was deleted during a session that started with Codehere here: nothing is left to check against (round 7, M1)
+    const gone = event === 'stop' && sessionRoot(start, input.session_id || 'default');
+    if (gone && !claimedElsewhere(claimsAt(null, start), key)) emitJson({ systemMessage: 'codehere ⊘ .codehere/ was deleted during this session · the finish check did not run' });
+    quiet();
+  }
   if (via === 'plugin') {
-    pluginGate(root, input);
+    pluginGate(root, input, event);
     CLI = `npx codehere@${VERSION}`;
   }
   const claims = claimsAt(root, start);
   if (claimedElsewhere(claims, key)) quiet();
-  if (event === 'session-start' || event === 'stop') pruneClaims(claims);
+  // the claims kept next to the approvals while .codehere/ was gone too (round 7, n4)
+  if (event === 'session-start' || event === 'stop') for (const d of new Set([claims, claimsAt(null, start)])) pruneClaims(d);
   try {
     if (event === 'session-start') return sessionStart(root, input, agent, via === 'plugin' && oldRepoHooks(process.env.CLAUDE_PROJECT_DIR || input.cwd || root));
     if (event === 'prompt') return promptSubmit(root, input);
@@ -247,6 +281,7 @@ function sessionStart(root, input, agent, oldHooks) {
   s.transcript = input.transcript_path || s.transcript;
   const fresh = !input.source || ['startup', 'clear', 'new'].includes(input.source);
   const key = input.session_id || 'default';
+  noteSession(root, key);
   if (isGitRepo(root) && !s.baseline && s.record === undefined && !fresh) {
     // Resumed or compacted, but state.json lost the entry (pushed out by newer sessions, or written over by another
     // session's check): a snapshot taken now would start from the agent's own changes (round 9). The record written
@@ -1304,6 +1339,9 @@ function stop(root, input) {
   const cfg = readConfig(root);
   const state = readState(root);
   const sid = input.session_id || 'default';
+  // The note outside the repo says this session started here, and its state.json entry and record are both gone
+  // (records are never pruned): Codehere's own files were deleted, reported as a deleted config.json is (round 7, M1)
+  const stateGone = !state.sessions[sid] && !fs.existsSync(recordFile(root, { record: recordName(sid) })) && sessionRoot(root, sid) === repoKey(root);
   const s = session(state, sid);
   const mayBlock = (s.stopBlocks || 0) < 3; // never trap the agent: after 3 blocks, only observe
   // Only this session is written from this copy; every other one is taken as it is on disk then, so sessions that
@@ -1367,7 +1405,8 @@ function stop(root, input) {
   const rawStart = new Map(record ? Object.entries(record.ids).map(([f, id]) => [nfc(f), id]) : []);
   const rawChanged = rawNow ? [...new Set([...Object.keys(rawNow), ...Object.keys(record.ids)])].filter((f) => rawNow[f] !== record.ids[f]) : [];
   const gitSettings = gitSettingsChanged(root, s, changed);
-  const settings = [...settingsChanged(root, s), ...gitSettings];
+  const gone = stateGone ? ['.codehere/local/', ...(fs.existsSync(paths(root).config) ? [] : ['.codehere/config.json'])] : [];
+  const settings = [...settingsChanged(root, s), ...gitSettings, ...gone];
   const team = teamChanged(root, s);
   // nothing is weakened now: a weakening undone and made again is shown in full, not as the same one, and the agent is
   // sent back for it again (cold reviews of the short line and of the count)

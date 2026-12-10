@@ -502,8 +502,15 @@ export async function uninstall() {
   } else {
     // Without its config.json, .codehere/ is team content only: the Codehere plugin stays off in this repo for every
     // teammate once this is committed (a plugin-only repo has no hook file whose removal would tell them)
-    if (ownPath(root, p.config)) fs.rmSync(p.config, { force: true });
-    console.log(`- Kept .codehere/: it holds ${held.join(', ')}. Removed .codehere/config.json, so Codehere is off here. Delete .codehere/ yourself if the team no longer needs it.`);
+    // a config.json that is a link is removed as a link, never through it (round 7, n3)
+    if (ownPath(root, p.base)) fs.rmSync(p.config, { force: true });
+    let gone = true;
+    try {
+      fs.lstatSync(p.config);
+      gone = false;
+    } catch {}
+    const config = gone ? 'Removed .codehere/config.json, so Codehere is off here.' : 'Could not remove .codehere/config.json, so the Codehere plugin still runs here: remove it yourself.';
+    console.log(`- Kept .codehere/: it holds ${held.join(', ')}. ${config} Delete .codehere/ yourself if the team no longer needs it.`);
   }
   console.log('Codehere is removed from this repo on this machine. Commit the changes so your team gets them too.');
 }
