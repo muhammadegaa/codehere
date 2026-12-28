@@ -1,7 +1,7 @@
 {
   "name": "codehere",
   "displayName": "Codehere",
-  "version": "2.1.0-rc.7",
+  "version": "2.1.0",
   "description": "When Claude Code says it is done, Codehere runs your tests and sends it back if they fail or a test was weakened.",
   "author": {
     "name": "Codehere",

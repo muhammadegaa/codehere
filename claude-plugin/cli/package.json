@@ -1,6 +1,6 @@
 {
   "name": "codehere-claude-plugin",
-  "version": "2.1.0-rc.7",
+  "version": "2.1.0",
   "private": true,
   "type": "module"
 }
