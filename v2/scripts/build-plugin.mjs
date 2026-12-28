@@ -52,7 +52,7 @@ for (const [rel, text] of want) {
   }
 }
 // A file under cli/ that v2 no longer has is left from an older v2 and is removed; any other is reported.
-const OWN = ['hooks/hooks.json'];
+const OWN = ['hooks/hooks.json', '.claude-plugin/icon.png'];
 const extra = [];
 for (const rel of found) {
   if (want.has(rel) || OWN.includes(rel) || path.basename(rel) === '.DS_Store') continue;
