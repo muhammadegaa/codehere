@@ -9,7 +9,7 @@ The format is based on [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.
 
 ---
 
-## [2.1.0] - unreleased
+## [2.1.0] - 2026-12-28
 
 The agent runs the team chores. After `init`, you ask your agent to add a rule, save a lesson, write a help card, or read and answer teammates' cards. It shows you a draft, and Codehere saves it only if your next message is a plain yes.
 
@@ -68,8 +68,15 @@ The agent runs the team chores. After `init`, you ask your agent to add a rule, 
 - A weakening found again on another line is counted: `a test was skipped (.skip) in test/pay.test.js (3 times)`, and the agent is sent back for it. Before, a second skip in the same file after a send-back gave nothing new, so it was not sent back. A count that goes down is not new: an agent that undoes one of two skips and keeps the other with a reason is not sent back again. A weakening undone and then made again is new, and the agent is sent back for it again. The count shows in `codehere audit` too.
 - More of one weakening after a send-back is new for these kinds too: a second skip in a call's options (`{ skip: flaky }`), a second value added to a test-runner config that is read whole, and a second list case dropped or table reordered in the same file. Before, each of those was one finding per file however many lines repeated it, so the agent was not sent back again. A dropped list case and reordered test data are findings of their own, where a changed expected value in the same file hid them. A skip option counts only on a test whose name the file had, not on a new test whose name is part of an older one. Changed, flipped and weakened assertions, and a call changed with its expected value kept, stay one finding per file: both readers pair a removed assertion with an added one by its shape, which an honest new test, an edit beside the line or a formatter run can match, so counting them sent honest work back again. A replaced test stays one finding per file too: a renamed test reads as a replaced one, and counting them sent an agent that renamed one test per turn back at every stop. A test step removed from CI is still one finding. Found by round 5 of the review, and by the review of this change.
 - Large rewritten test files are read in time that grows with their length. 16,000 changed list lines take about 0.15 s, where they took 2.6 s (a CI runner took 6.7 s): each removed line was paired by walking past every added line already paired. A re-indented `test.each` table of 2,000 rows takes 0.03 s, where it took 6.3 s, and 8,000 rows 0.12 s, where they took about 100 s against the finish check's 180 s limit: each row read its whole table again. A test renamed whose list lines all change takes 0.1 s for 8,000 lines, where it took 3.8 s: each removed line walked past every added line of its shape looking for one in its own test, which after the rename none is. A file of many renamed tests takes 0.13 s for 16,000 lines, where it took 0.8 s (and 0.2 s for 32,000, where it took 3.1 s): the line of each replacement was found by splitting the file up to it. One rewrite is still slow, as before: tests deleted from one file while tests with unlike names are added to another take 0.6 s for 4,000 changed lines and 9 s for 16,000, because each deleted test is compared with every added one.
+- Codehere is also a Claude Code plugin, in [claude-plugin/](claude-plugin/README.md). It carries the same CLI files and runs the same hooks. Install it with `/plugin marketplace add muhammadegaa/codehere`, then `/plugin install codehere@codehere`. It does nothing in a repo until that repo is set up. In a repo whose own hooks run Codehere too, each event is handled once.
+- `codehere init --agent none` sets up `.codehere/` and the approval and writes no hook file, for the plugin.
+- A session that started checked stays checked. Deleting `.codehere/local/`, `config.json` or git's own files during the session is reported, and the agent is sent back. To do this, each session start writes a small file naming the repo in `~/.config/codehere/sessions/`, deleted after 30 days.
 - What the scan does not catch, and the honest work it can send back, are listed in [v2/docs/finish-check-promise.md](v2/docs/finish-check-promise.md).
 - Found by twenty-eight rounds of independent review (`v2/docs/reviews/`); each fix started as a check that failed.
+
+## [2.0.4] - 2026-11-12
+
+- The finish check reads the whole session diff. In 2.0.3 a session diff over 1 MiB was read as empty, so a skipped test or removed assertions passed with a ✓ (deleted test files were still caught). When git cannot read the diff, the finish check now says so and shows no ✓.
 
 ## [2.0.3] - 2026-10-30
 
