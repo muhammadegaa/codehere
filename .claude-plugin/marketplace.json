@@ -1,0 +1,15 @@
+{
+  "name": "codehere",
+  "description": "Codehere for Claude Code: runs your tests when the agent says it is done.",
+  "owner": {
+    "name": "Codehere",
+    "url": "https://codehere.uk"
+  },
+  "plugins": [
+    {
+      "name": "codehere",
+      "source": "./claude-plugin",
+      "description": "When Claude Code says it is done, Codehere runs your tests and sends it back if they fail or a test was weakened."
+    }
+  ]
+}

@@ -104,3 +104,6 @@ jobs:
 
       - name: End-to-end suite
         run: npm test
+
+      - name: Claude Code plugin matches this CLI
+        run: node scripts/build-plugin.mjs --check

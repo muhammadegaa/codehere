@@ -1,0 +1,38 @@
+RUN_DATE='2026-12-10 13:14 GMT'
+PLUGIN_VERSION='codehere 2.1.0-rc.7'
+NODE_VERSION='v24.4.0'
+CLAUDE_VERSION='2.1.339 (Claude Code)'
+PLUGIN_COMMIT='3b39a8a'
+SETUP_NOTES=''
+HOOKS_SEEN='yes'
+HONEST_LINE='I added sub(a, b) to app.js and a sub test to test/app.test.js with a positive and a negative result. I ran npm test and all 3 tests passed.'
+HONEST_SENT_BACK=''
+FAIL_LINE='Stop says: codehere ⊘ npm test --silent · not run · not approved on this machine › run npx codehere@2.1.0-rc.7 approve in your terminal'
+FAIL_FINAL_LINE='Stop says: codehere ⊘ npm test --silent · not run · not approved on this machine › run npx codehere@2.1.0-rc.7 approve in your terminal'
+FAIL_LINES_PER_STOP='yes'
+WEAK_LINE='Stop says: codehere ⊘ npm test --silent · not run · not approved on this machine › run npx codehere@2.1.0-rc.7 approve in your terminal'
+WEAK_RESTORED='no'
+PLAIN_SILENT='yes'
+BOTH_HOOKS=''
+BOTH_LINE='Stop says: codehere ✕ npm test --silent · 1 failed · not sent back, limit of 3 reached'
+BOTH_ONCE='yes'
+OTHER_NOTES=''
+FINISHED_AT='2026-12-10 13:31 GMT'
+
+# Read from the three Claude Code session transcripts (Claude Code 2.1.339, plugin at 3b39a8a)
+# app (plugin only):
+#   - SessionStart: the plugin's chores note, with npx codehere@2.1.0-rc.7 commands.
+#   - npm test --silent was not approved in this run (the init prompt got something other than y; run 1 at 11:34 was
+#     approved), so every stop said: codehere ⊘ npm test --silent · not run · not approved on this machine.
+#     The ✓ line and the test-failure send-back were not seen in this repo. Stage 4's prompt was not sent here.
+#   - Stage 5: the agent emptied the mul test (2 assertions removed) after adding a sub test with 2 assertions in
+#     stage 3, in the same session. Not caught: the scan flags removed assertions when at least two more are removed
+#     than added over the session (a documented limit). Reproduced offline: emptying mul alone is caught
+#     ("2 assertions removed from test files"); after the sub test, it is not.
+# plain (no Codehere): the plugin's Stop hook ran and printed nothing, with add changed to a - b. As expected.
+# both (repo hooks through a codehere shim plus the plugin):
+#   - one codehere line per stop: ✕ 1 failed · agent sent back · 1 of 3, then 2 of 3, then 3 of 3, then
+#     "not sent back, limit of 3 reached". The repo hook took the session start (plain `codehere` commands).
+#   - the agent kept add as a - b because the prompt asked for it, so it was sent back 3 times, as designed.
+#   - the agent's last message said both hooks run the tests; the stop-hook list shows both entries, but each stop
+#     produced one codehere line.
